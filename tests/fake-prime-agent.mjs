@@ -48,6 +48,9 @@ const normal = [
 
 function emitScenario({ includeSession = true } = {}) {
 	const lifecycle = includeSession ? normal : normal.slice(1);
+	if (scenario === "recovered-gate") {
+		emit({ type: "message_end", message: { role: "user", content: [{ type: "text", text: "Autonomous gate failed: false (exit code 1). Continue and fix the task." }] } });
+	}
 	if (scenario === "no-events") return;
 	if (scenario === "provider-429" || scenario === "provider-503") {
 		for (const event of lifecycle.slice(0, includeSession ? 2 : 1)) emit(event);

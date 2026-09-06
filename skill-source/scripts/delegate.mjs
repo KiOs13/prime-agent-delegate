@@ -742,6 +742,8 @@ let terminalStatus = null;
 let terminalReason = null;
 
 let child = null;
+let gateChild = null;
+const finalGates = [];
 let stdoutBuffer = "";
 let finalText = "";
 let eventCount = 0;
@@ -1014,8 +1016,13 @@ function terminateChild(reason) {
 	idleTimer = null;
 	clearTimeout(noChangeTimer);
 	noChangeTimer = null;
-	const pid = child?.pid;
+	const pid = gateChild?.pid ?? child?.pid;
 	if (!pid) return;
+	if (gateChild) {
+		const gate = finalGates.at(-1);
+		gate.status = timedOut ? "timed_out" : reason.startsWith("interrupted") ? "interrupted" : "failed";
+		gate.finishedAt = new Date().toISOString();
+	}
 	const result = terminateProcessTree(pid);
 	appendSyntheticEvent({ kind: "terminate", reason, result });
 	if (result === "termination_failed") {
@@ -1070,7 +1077,7 @@ function onOverallTimeout() {
 	if (finalized) return;
 	timedOut = true;
 	pendingCondition = null;
-	if (child && !attemptClosed) {
+	if (gateChild || (child && !attemptClosed)) {
 		terminateChild("overall_timeout");
 	} else {
 		// No child in flight (e.g. waiting out a restart delay): finalize now.
@@ -1181,7 +1188,62 @@ function currentGitChangedPaths() {
 	return { ok: true, paths: parsePorcelainV1Z(result.stdout) };
 }
 
-function onChildClose(code, signal) {
+async function runFinalGates() {
+	for (const [index, command] of options.autonomousGates.entries()) {
+		if (finalized || timedOut || Date.now() >= overallDeadlineMs) {
+			if (!finalized) onOverallTimeout();
+			return false;
+		}
+		const gate = {
+			index: index + 1, command: sanitize(command), status: "running",
+			exitCode: null, signal: null, output: "", startedAt: new Date().toISOString(), finishedAt: null,
+		};
+		finalGates.push(gate);
+		appendSyntheticEvent({ kind: "final_gate_start", index: gate.index, command: gate.command });
+		const fullCmd = `cd ${shellQuote(wslCwd)} && ${shellJoin(["env", ...gitContext.environment, ...runtimeEnvironment, "bash", "-c", command])}`;
+		const passed = await new Promise((resolveGate) => {
+			let output = Buffer.alloc(0);
+			let spawnError = null;
+			let terminationFailed = false;
+			const capture = (chunk) => {
+				// Gate output is diagnostic evidence, not an unbounded build log.
+				output = Buffer.concat([output, Buffer.from(chunk).subarray(0, Math.max(0, 16384 - output.length))]);
+				gate.output = sanitize(output.toString("utf8"));
+			};
+			const processGate = WSL_MODE
+				? spawn("bash", ["-lc", fullCmd], { cwd: wslCwd, detached: true, stdio: ["ignore", "pipe", "pipe"] })
+				: spawn("wsl.exe", ["bash", "-lc", fullCmd], { stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
+			gateChild = processGate;
+			health = updateHealth(health, { childPid: processGate.pid, lastReason: "final_gate_running", now: Date.now() });
+			flushHealth();
+			processGate.stdout.on("data", capture);
+			processGate.stderr.on("data", capture);
+			processGate.on("error", (error) => { spawnError = error; capture(error.message); });
+			processGate.on("exit", () => {
+				// Reap any same-group descendants even when the gate shell exits first.
+				if (WSL_MODE && processGate.pid && linuxProcessGroupAlive(processGate.pid)) {
+					terminationFailed = terminateProcessTree(processGate.pid) === "termination_failed";
+				}
+			});
+			processGate.on("close", (exitCode, signal) => {
+				gateChild = null;
+				if (finalized) { resolveGate(false); return; }
+				gate.exitCode = exitCode;
+				gate.signal = signal;
+				// Synchronous descendant cleanup can outlast the deadline before its timer fires.
+				if (Date.now() >= overallDeadlineMs) timedOut = true;
+				if (gate.status === "running") gate.status = timedOut ? "timed_out" : !spawnError && !terminationFailed && exitCode === 0 && !signal ? "passed" : "failed";
+				gate.finishedAt = new Date().toISOString();
+				appendSyntheticEvent({ kind: "final_gate_end", ...gate });
+				resolveGate(gate.status === "passed");
+			});
+		});
+		if (!passed) return false;
+	}
+	return true;
+}
+
+async function onChildClose(code, signal) {
 	if (finalized || attemptClosed) return;
 	attemptClosed = true;
 	clearTimeout(startupTimer);
@@ -1199,7 +1261,7 @@ function onChildClose(code, signal) {
 	noChangeTimer = null;
 
 	const protocol = evaluateProtocol(attemptProtocol);
-	const classification = classifyChildExit({
+	let classification = classifyChildExit({
 		exitCode: code,
 		signal,
 		attemptEventCount,
@@ -1260,6 +1322,46 @@ function onChildClose(code, signal) {
 		appendSyntheticEvent({ kind: "inline_integrity_fallback", nextTransportMode: "task-parts" });
 		spawnAttempt();
 		return;
+	}
+
+	// A verification command must not supply the change the worker was required to make.
+	if (classification.kind === "completed" && options.requireChange) {
+		const beforeGates = currentGitPorcelain();
+		if (!beforeGates.ok || beforeGates.value === gitContext.baseline) {
+			const reason = beforeGates.ok ? "required_change_missing" : beforeGates.error;
+			lastClassification = {
+				kind: "failed", reason, terminalStatus: STATUS.FAILED,
+				failureClass: beforeGates.ok ? "contract" : "git",
+				failureOwner: beforeGates.ok ? "prime_agent" : "delegate_skill",
+			};
+			Object.assign(attempts.at(-1), { kind: "failed", reason });
+			appendSyntheticEvent({ kind: reason });
+			finalize(STATUS.FAILED, reason, reason);
+			return;
+		}
+	}
+
+	if (classification.kind === "completed" && options.autonomous) {
+		const passed = await runFinalGates();
+		if (finalized) return;
+		if (timedOut || forcedTerminalReason) {
+			const reason = forcedTerminalReason ?? "overall_timeout";
+			lastClassification = {
+				kind: timedOut ? "timed_out" : "failed", reason,
+				failureClass: forcedTerminalReason ? "process" : "timeout", failureOwner: "delegate_skill",
+			};
+			Object.assign(attempts.at(-1), { kind: lastClassification.kind, reason });
+			finalize(forcedTerminalReason ? STATUS.FAILED : STATUS.TIMED_OUT, reason, "final_gate_terminated");
+			return;
+		}
+		if (!passed) {
+			classification = {
+				kind: "failed", reason: "autonomous_gate_failed", terminalStatus: STATUS.FAILED,
+				failureClass: "gate", failureOwner: "project",
+			};
+			lastClassification = classification;
+			Object.assign(attempts.at(-1), { kind: classification.kind, reason: classification.reason });
+		}
 	}
 
 	if (options.allowedChanges.length > 0) {
@@ -1366,7 +1468,7 @@ function onChildClose(code, signal) {
 	}
 
 	if (classification.kind === "completed" || classification.kind === "timed_out" || classification.kind === "failed" || classification.kind === "config_error") {
-		const porcelain = [FAILURE_KIND.REPEATED_TOOL_FAILURE, FAILURE_KIND.MAX_TURNS_EXHAUSTED, FAILURE_KIND.RUNAWAY_TURNS].includes(classification.reason)
+		const porcelain = [FAILURE_KIND.REPEATED_TOOL_FAILURE, FAILURE_KIND.MAX_TURNS_EXHAUSTED, FAILURE_KIND.RUNAWAY_TURNS, "autonomous_gate_failed"].includes(classification.reason)
 			? currentGitPorcelain()
 			: null;
 		finalize(
@@ -1417,6 +1519,8 @@ function onChildClose(code, signal) {
 
 function finalize(status, reason, decisionReason, worktreeDiff) {
 	if (finalized) return;
+	// Interrupts finalize synchronously, before the killed gate's close callback.
+	if (gateChild) appendSyntheticEvent({ kind: "final_gate_end", ...finalGates.at(-1) });
 	finalized = true;
 	attemptClosed = true;
 	clearTimeout(startupTimer);
@@ -1498,6 +1602,7 @@ function finalize(status, reason, decisionReason, worktreeDiff) {
 		autonomousMaxTurns: options.autonomous ? autonomousMaxTurns : null,
 		autonomousMaxTokens: options.autonomous ? autonomousMaxTokens : null,
 		autonomousGateCount: options.autonomousGates.length,
+		finalGates,
 		attemptCount: attempt,
 		restartCount,
 		restartReasons,

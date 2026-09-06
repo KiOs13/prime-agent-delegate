@@ -7,7 +7,7 @@ description: Delegate bounded implementation, prototyping, investigation, or tes
 
 Use `/usr/bin/prime-agent` in the local `Ubuntu` WSL distribution. Reuse its
 current configuration and credentials. Do not install, update, log out, or
-expose credentials. Prime Agent `0.8.1` is the verified runtime.
+expose credentials. Prime Agent `0.9.3` is the verified runtime.
 
 ## Authority
 
@@ -301,6 +301,13 @@ active without a launcher turn-count limit.
 At child completion, every changed Git path is also checked exactly against
 all `--allow-change` values. Any extra path fails as `unauthorized_change`
 without deleting the partial worktree.
+
+Before accepting an otherwise successful autonomous run, the launcher reruns
+the explicit gates in the delegated cwd, under the remaining overall deadline.
+Use deterministic, repeatable checks: Prime may have already run them. RPC exit
+0 alone does not prove Prime's gates passed. A failed final check produces
+`autonomous_gate_failed`; `summary.finalGates` records bounded, redacted evidence.
+Final Git checks include any files changed by these verification commands.
 
 Check an existing run without starting Prime:
 

@@ -60,6 +60,170 @@ function sha256(path) {
 	return createHash("sha256").update(readFileSync(path)).digest("hex");
 }
 
+test("final autonomous gate rejects false and accepts true for RPC and CLI", () => {
+	for (const transport of ["rpc", "cli"]) for (const gate of ["false", "true"]) {
+		const cwd = createRepo();
+		const outDir = join(cwd, ".prime-delegate", "gate");
+		const result = runDelegate({ cwd, outDir, prompt: "gate fixture", args: [
+			"--transport", transport, "--autonomous", "--require-change", "--autonomous-gate", gate,
+		] });
+		assert.equal(result.status, gate === "true" ? 0 : 1, result.stderr);
+		const summary = json(join(outDir, "summary.json"));
+		assert.equal(summary.protocolComplete, true);
+		assert.equal(summary.exitCode, 0);
+		assert.equal(summary.finalGates.length, 1);
+		assert.equal(summary.finalGates[0].index, 1);
+		assert.equal(summary.finalGates[0].command, gate);
+		assert.equal(summary.finalGates[0].status, gate === "true" ? "passed" : "failed");
+		assert.equal(summary.finalGates[0].exitCode, gate === "true" ? 0 : 1);
+		assert.ok(summary.finalGates[0].startedAt);
+		assert.ok(summary.finalGates[0].finishedAt);
+		assert.equal(summary.status, gate === "true" ? "completed" : "failed");
+		if (gate === "false") {
+			assert.equal(summary.terminalReason, "autonomous_gate_failed");
+			assert.equal(summary.failureClass, "gate");
+			assert.equal(summary.failureOwner, "project");
+		}
+		const events = readFileSync(join(outDir, "events.jsonl"), "utf8");
+		assert.match(events, /final_gate_start/);
+		assert.match(events, /final_gate_end/);
+	}
+});
+
+test("final autonomous gate stops at the first failure and records output", () => {
+	const cwd = createRepo();
+	const outDir = join(cwd, ".prime-delegate", "gate");
+	const result = runDelegate({ cwd, outDir, prompt: "gate fixture", args: [
+		"--autonomous", "--require-change", "--autonomous-gate", "true", "--autonomous-gate", "echo gate-failure; false",
+		"--autonomous-gate", "touch should-not-run",
+	] });
+	assert.equal(result.status, 1);
+	const summary = json(join(outDir, "summary.json"));
+	assert.deepEqual(summary.finalGates.map(({ index, status }) => ({ index, status })), [
+		{ index: 1, status: "passed" }, { index: 2, status: "failed" },
+	]);
+	assert.match(summary.finalGates[1].output, /gate-failure/);
+	assert.equal(existsSync(join(cwd, "should-not-run")), false);
+});
+
+test("final autonomous gate accepts recovered historical failure", () => {
+	const cwd = createRepo();
+	const outDir = join(cwd, ".prime-delegate", "gate");
+	const result = runDelegate({ cwd, outDir, scenario: "recovered-gate", prompt: "gate fixture", args: [
+		"--autonomous", "--require-change", "--autonomous-gate", "true",
+	] });
+	assert.equal(result.status, 0, result.stderr);
+	assert.equal(json(join(outDir, "summary.json")).finalGates[0].status, "passed");
+});
+
+test("final autonomous gate is skipped for failed or incomplete workers", () => {
+	for (const scenario of ["task-spec", "missing-agent-end"]) {
+		const cwd = createRepo();
+		const outDir = join(cwd, ".prime-delegate", "gate");
+		const result = runDelegate({ cwd, outDir, scenario, prompt: "gate fixture", args: [
+			"--autonomous", "--require-change", "--autonomous-gate", "touch should-not-run",
+		] });
+		assert.equal(result.status, 1);
+		assert.deepEqual(json(join(outDir, "summary.json")).finalGates, []);
+		assert.equal(existsSync(join(cwd, "should-not-run")), false);
+	}
+});
+
+test("final autonomous gate writes are included in final change allowlist", () => {
+	const cwd = createRepo();
+	const outDir = join(cwd, ".prime-delegate", "gate");
+	const result = runDelegate({ cwd, outDir, prompt: "gate fixture", args: [
+		"--autonomous", "--require-change", "--allow-change", "fake-prime-output.txt",
+		"--autonomous-gate", "touch gate-unauthorized.txt",
+	] });
+	assert.equal(result.status, 1);
+	const summary = json(join(outDir, "summary.json"));
+	assert.equal(summary.finalGates[0].status, "passed");
+	assert.equal(summary.terminalReason, "unauthorized_change");
+	assert.deepEqual(summary.unauthorizedChanges, ["gate-unauthorized.txt"]);
+});
+
+test("final autonomous gate reaps descendants after a successful shell exit", () => {
+	const cwd = createRepo();
+	const outDir = join(cwd, ".prime-delegate", "gate");
+	const pidFile = join(mkdtempSync(join(tmpdir(), "prime-gate-pid-")), "descendant.pid");
+	const result = runDelegate({ cwd, outDir, prompt: "gate fixture", args: [
+		"--autonomous", "--require-change", "--autonomous-gate", `sleep 60 & echo $! > '${pidFile}'; exit 0`,
+	] });
+	const pid = Number(readFileSync(pidFile, "utf8").trim());
+	try {
+		assert.equal(result.status, 0, result.stderr);
+		assert.equal(json(join(outDir, "summary.json")).finalGates[0].status, "passed");
+		assert.equal(existsSync(`/proc/${pid}`), false, `gate descendant ${pid} survived normal exit`);
+	} finally {
+		if (existsSync(`/proc/${pid}`)) { try { process.kill(pid, "SIGKILL"); } catch {} }
+	}
+});
+
+test("final autonomous gate cannot pass after cleanup exceeds the deadline", () => {
+	const cwd = createRepo();
+	const outDir = join(cwd, ".prime-delegate", "gate");
+	const result = runDelegate({ cwd, outDir, prompt: "gate fixture", args: [
+		"--autonomous", "--require-change", "--timeout-ms", "2000", "--startup-grace-ms", "1000",
+		"--autonomous-gate", `bash -c 'trap "" TERM; sleep 60' & sleep 0.1; exit 0`,
+	] });
+	assert.equal(result.status, 1, result.stderr);
+	const summary = json(join(outDir, "summary.json"));
+	assert.equal(summary.terminalReason, "overall_timeout");
+	assert.equal(summary.failureClass, "timeout");
+	assert.equal(summary.finalGates[0].status, "timed_out");
+});
+
+test("final autonomous gate cannot supply a missing worker change", () => {
+	const cwd = createRepo();
+	const outDir = join(cwd, ".prime-delegate", "gate");
+	const result = runDelegate({ cwd, outDir, scenario: "no-change", prompt: "gate fixture", args: [
+		"--autonomous", "--require-change", "--allow-change", "gate-output.txt",
+		"--autonomous-gate", "touch gate-output.txt",
+	] });
+	assert.equal(result.status, 1);
+	assert.equal(json(join(outDir, "summary.json")).terminalReason, "required_change_missing");
+});
+
+for (const stop of ["timeout", "SIGTERM"]) test(`final autonomous gate ${stop} terminates descendants`, async () => {
+	const cwd = createRepo();
+	const outDir = join(cwd, ".prime-delegate", "gate");
+	const fixture = mkdtempSync(join(tmpdir(), "prime-gate-stop-"));
+	const promptFile = join(fixture, "task.md");
+	const pidFile = join(fixture, "descendant.pid");
+	writeFileSync(promptFile, "gate fixture");
+	const child = spawn(process.execPath, [DELEGATE, "--wsl-mode", "--cwd", cwd,
+		"--prompt-file", promptFile, "--out-dir", outDir, "--timeout-ms", stop === "timeout" ? "3000" : "15000",
+		"--startup-grace-ms", "2000", "--max-infra-restarts", "0", "--autonomous", "--require-change",
+		"--autonomous-gate", `sleep 60 & echo $! > '${pidFile}'; wait`,
+	], { env: { ...process.env, GIT_DIR: undefined, GIT_WORK_TREE: undefined,
+		PRIME_AGENT_DELEGATE_TEST_MODE: "1", PRIME_AGENT_DELEGATE_TEST_EXEC: FAKE_PRIME,
+		PRIME_AGENT_DELEGATE_FAKE_SCENARIO: "normal",
+	}, stdio: ["ignore", "ignore", "pipe"] });
+	let stderr = "";
+	child.stderr.on("data", (chunk) => { stderr += chunk; });
+	const exited = new Promise((resolveExit) => child.on("close", (code) => resolveExit(code)));
+	const failSafe = setTimeout(() => child.kill("SIGKILL"), 20000);
+	let descendantPid;
+	try {
+		const deadline = Date.now() + 10000;
+		while (!existsSync(pidFile) && child.exitCode === null && Date.now() < deadline) await new Promise((tick) => setTimeout(tick, 50));
+		assert.equal(existsSync(pidFile), true, `gate should start: ${stderr}`);
+		descendantPid = Number(readFileSync(pidFile, "utf8").trim());
+		if (stop === "SIGTERM") child.kill(stop);
+		assert.equal(await exited, 1, stderr);
+		const summary = json(join(outDir, "summary.json"));
+		assert.equal(summary.terminalReason, stop === "timeout" ? "overall_timeout" : "interrupted");
+		assert.equal(summary.finalGates[0].status, stop === "timeout" ? "timed_out" : "interrupted");
+		assert.match(readFileSync(join(outDir, "events.jsonl"), "utf8"), /final_gate_end/);
+		assert.equal(existsSync(`/proc/${descendantPid}`), false, `gate descendant ${descendantPid} survived ${stop}`);
+	} finally {
+		clearTimeout(failSafe);
+		if (child.exitCode === null) child.kill("SIGKILL");
+		if (descendantPid && existsSync(`/proc/${descendantPid}`)) { try { process.kill(descendantPid, "SIGKILL"); } catch {} }
+	}
+});
+
 test("LF linked worktrees preserve clean, dirty, and read-only gates", () => {
 	const repo = createRepo();
 	for (const mode of ["allowed", "dirty", "read-only"]) {
