@@ -3,9 +3,10 @@ import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import test, { after } from "node:test";
 
-const SCRIPT = new URL("../skill-source/scripts/reconcile-runs.mjs", import.meta.url).pathname;
+const SCRIPT = fileURLToPath(new URL("../skill-source/scripts/reconcile-runs.mjs", import.meta.url));
 
 function runReconcile(root, args = []) {
 	return spawnSync(process.execPath, [SCRIPT, "--runs-root", root, ...args], { encoding: "utf8" });

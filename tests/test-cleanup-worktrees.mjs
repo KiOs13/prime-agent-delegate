@@ -4,6 +4,7 @@ import { existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import test, { after } from "node:test";
 
 // Every fixture root is registered here and removed when the file finishes.
@@ -21,7 +22,7 @@ after(() => {
 	for (const dir of TEMP_ROOTS) rmSync(dir, { recursive: true, force: true });
 });
 
-const SCRIPT = new URL("../skill-source/scripts/cleanup-worktrees.mjs", import.meta.url).pathname;
+const SCRIPT = fileURLToPath(new URL("../skill-source/scripts/cleanup-worktrees.mjs", import.meta.url));
 
 function git(args, cwd) {
 	const result = spawnSync("git", ["-C", cwd, ...args], { encoding: "utf8" });
