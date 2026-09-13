@@ -21,6 +21,9 @@ import {
 	decideRestart,
 	evaluateProtocol,
 	evaluateHealthStatus,
+	extractUsageTokens,
+	accumulateUsage,
+	providerFailureEvidence,
 	isLinuxProcessRunningFromStat,
 	normalizeRunMetadata,
 	parsePorcelainV1Z,
@@ -31,7 +34,10 @@ import {
 	recordRestarting,
 	recordRepeatedToolFailure,
 	recordTerminal,
+	recordUsage,
 	recordValidEvent,
+	stepStallTracking,
+	tokenBudgetExceeded,
 	shouldStopForNoChange,
 	splitUtf8ByBytes,
 	stepRunawayTurnTracking,
@@ -84,7 +90,7 @@ function parseArgs(argv) {
 		"--autonomous-max-continuations", "--autonomous-max-turns", "--autonomous-max-tokens",
 		"--startup-grace-ms", "--idle-timeout-ms", "--max-infra-restarts", "--restart-delay-ms",
 		"--no-change-timeout-ms", "--no-change-max-tool-calls", "--repeated-tool-failure-limit", "--status-dir",
-		"--runaway-turns-limit",
+		"--runaway-turns-limit", "--max-total-tokens", "--stall-tool-calls",
 	]);
 	for (let i = 0; i < argv.length; i++) {
 		const arg = argv[i];
@@ -266,14 +272,41 @@ function resolveWslGitContext(cwd, wslCwd) {
 		if (error?.code !== "ENOENT") fail(`Cannot inspect Git metadata: ${error.message}`);
 	}
 	const command = environment.length > 0
-		? ["env", ...environment, "git", "status", "--porcelain"]
-		: ["git", "status", "--porcelain"];
+		? ["env", ...environment, "git", "-c", "core.autocrlf=false", "status", "--porcelain"]
+		: ["git", "-c", "core.autocrlf=false", "status", "--porcelain"];
 	const cmd = `cd ${shellQuote(wslCwd)} && ${shellJoin(command)}`;
 	const result = runWslBashSync(cmd);
 	if (result.status !== 0) {
 		fail(`WSL Git preflight failed for ${cwd}: ${(result.stderr || result.stdout).trim()}`);
 	}
-	return { environment, mode, baseline: result.stdout };
+	const zCommand = environment.length > 0
+		? ["env", ...environment, "git", "-c", "core.autocrlf=false", "status", "--porcelain=v1", "-z"]
+		: ["git", "-c", "core.autocrlf=false", "status", "--porcelain=v1", "-z"];
+	const zResult = runWslBashSync(`cd ${shellQuote(wslCwd)} && ${shellJoin(zCommand)}`);
+	const baselinePaths = zResult.status === 0 ? parsePorcelainV1Z(zResult.stdout) : parsePorcelainPaths(result.stdout);
+	return { environment, mode, baseline: result.stdout, baselinePaths };
+}
+
+// Fallback path extraction for plain (non -z) porcelain text. Only used when the
+// NUL-separated probe fails; the -z form is authoritative.
+function parsePorcelainPaths(text) {
+	return [...new Set(
+		String(text ?? "")
+			.split(/\r?\n/)
+			.filter((line) => line.trim() !== "")
+			.map((line) => line.slice(3).trim().replaceAll("\\", "/"))
+			.filter(Boolean),
+	)];
+}
+
+// Compare worktree states as path sets. Line-ending-only differences (a CRLF
+// working tree over LF blobs) must not read as a real change.
+function samePathSet(left, right) {
+	return normalizedPathKey(left) === normalizedPathKey(right);
+}
+
+function normalizedPathKey(paths) {
+	return [...new Set((paths ?? []).map((path) => String(path).replaceAll("\\", "/")))].sort().join("\n");
 }
 
 function isPathInside(parent, candidate) {
@@ -530,6 +563,14 @@ const runawayTurnsLimit = parseIntOption(
 	"--runaway-turns-limit",
 	{ min: 0, max: 10 },
 );
+// Opt-in budget/stall watchdogs. 0 or unset disables them, so existing
+// invocations keep their current behaviour.
+const maxTotalTokens = options.maxTotalTokens === undefined
+	? null
+	: parseIntOption(options.maxTotalTokens, "--max-total-tokens", { min: 1 });
+const stallToolCallsLimit = options.stallToolCalls === undefined
+	? 0
+	: parseIntOption(options.stallToolCalls, "--stall-tool-calls", { min: 0, max: 100000 });
 const autonomousMaxContinuations = parseIntOption(options.autonomousMaxContinuations ?? DEFAULT_AUTONOMOUS_MAX_CONTINUATIONS, "--autonomous-max-continuations", { min: 1 });
 const autonomousMaxTurns = options.autonomousMaxTurns === undefined
 	? null
@@ -601,8 +642,12 @@ const runManifestPath = join(outDir, "run-manifest.json");
 const runtimeBinDir = join(outDir, "runtime-bin");
 const events = createWriteStream(eventsPath, { encoding: "utf8" });
 const errors = createWriteStream(stderrPath, { encoding: "utf8" });
-if (options.requireChange && gitContext.baseline !== "") {
-	fail("--require-change requires a clean delegated worktree");
+if (options.requireChange) {
+	const preflight = currentGitRealChangedPaths();
+	if (!preflight.ok) fail("Cannot capture Git baseline for --require-change");
+	if (preflight.paths.length > 0) {
+		fail("--require-change requires a clean delegated worktree");
+	}
 }
 const primeVersion = readPrimeVersion();
 
@@ -728,6 +773,8 @@ let health = createHealth({
 	restartDelayMs,
 	overallTimeoutMs: timeoutMs,
 	maxInfraRestarts,
+	maxTotalTokens,
+	stallToolCallsLimit,
 	processHost: WSL_MODE ? "wsl" : "windows",
 });
 atomicWriteJson(healthPath, health);
@@ -779,6 +826,10 @@ let currentTurnToolCalls = 0;
 let currentTurnHadText = false;
 let runawayStreak = 0;
 let runawayTurnsObserved = 0;
+let stallToolCalls = 0;
+let lastWorktreeSignature = null;
+let totalTokens = 0;
+let attemptTokens = 0;
 
 function flushHealth() {
 	if (healthWriteTimer) {
@@ -891,7 +942,13 @@ function processEventLine(rawLine) {
 
 function onValidEvent(event) {
 	if (forcedTerminalReason) return;
-	if ([FAILURE_KIND.REPEATED_TOOL_FAILURE, FAILURE_KIND.MAX_TURNS_EXHAUSTED, FAILURE_KIND.RUNAWAY_TURNS].includes(pendingCondition)) return;
+	if ([
+		FAILURE_KIND.REPEATED_TOOL_FAILURE,
+		FAILURE_KIND.MAX_TURNS_EXHAUSTED,
+		FAILURE_KIND.RUNAWAY_TURNS,
+		FAILURE_KIND.TOKEN_BUDGET,
+		FAILURE_KIND.STALL_NO_CHANGE,
+	].includes(pendingCondition)) return;
 	const wasFirstEvent = !firstEventSeen;
 	firstEventSeen = true;
 	if (wasFirstEvent && requestedTransport !== "rpc") armNoChangeTimer();
@@ -916,7 +973,7 @@ function onValidEvent(event) {
 			terminateChild(porcelain.error);
 			return;
 		}
-		if (porcelain.value !== gitContext.baseline) {
+		if (worktreeChangedSinceBaseline(porcelain)) {
 			health = updateHealth(health, { changeDetectedAt: new Date(now).toISOString(), lastReason: "change_detected", now });
 			clearTimeout(noChangeTimer);
 			noChangeTimer = null;
@@ -933,6 +990,42 @@ function onValidEvent(event) {
 			return;
 		}
 	}
+	// Post-change stall watchdog: after the first worktree change, count tool
+	// calls that produce no further change. Opt-in via --stall-tool-calls.
+	if (stallToolCallsLimit > 0 && toolCall) {
+		const porcelain = currentGitPorcelain();
+		if (!porcelain.ok) {
+			forcedTerminalReason = porcelain.error;
+			terminateChild(porcelain.error);
+			return;
+		}
+		const changedSinceBaseline = worktreeChangedSinceBaseline(porcelain);
+		const signature = worktreeSignature(porcelain);
+		// "changed" means new work: the worktree moved past the last observed
+		// state. Until the first change the no-change timer owns the decision.
+		const changed = changedSinceBaseline && signature !== lastWorktreeSignature;
+		lastWorktreeSignature = signature;
+		const step = changedSinceBaseline
+			? stepStallTracking({ stall: stallToolCalls, limit: stallToolCallsLimit, toolCall: true, changed })
+			: { stall: 0, stop: false, reason: "no_change_yet" };
+		stallToolCalls = step.stall;
+		health = updateHealth(health, {
+			stallToolCalls,
+			lastWorktreeChangeAt: changed ? new Date(now).toISOString() : health.lastWorktreeChangeAt,
+			now,
+		});
+		if (step.stop) {
+			pendingCondition = FAILURE_KIND.STALL_NO_CHANGE;
+			appendSyntheticEvent({
+				kind: FAILURE_KIND.STALL_NO_CHANGE,
+				limit: stallToolCallsLimit,
+				observed: stallToolCalls,
+				lastWorktreeChangeAt: health.lastWorktreeChangeAt,
+			});
+			terminateChild(FAILURE_KIND.STALL_NO_CHANGE);
+			return;
+		}
+	}
 	if (turnStart) {
 		currentTurnToolCalls = 0;
 		currentTurnHadText = false;
@@ -944,6 +1037,23 @@ function onValidEvent(event) {
 		currentTurnHadText = currentTurnHadText || assistantText(event.message).length > 0;
 	}
 	if (event?.type === "turn_end") {
+		const usage = extractUsageTokens(event);
+		if (usage) {
+			health = recordUsage(health, usage, { now });
+			totalTokens = health.totalTokens ?? 0;
+			attemptTokens = health.attemptTokens ?? 0;
+			if (tokenBudgetExceeded({ maxTotalTokens, totalTokens })) {
+				pendingCondition = FAILURE_KIND.TOKEN_BUDGET;
+				appendSyntheticEvent({
+					kind: FAILURE_KIND.TOKEN_BUDGET,
+					limit: maxTotalTokens,
+					observed: totalTokens,
+					attemptTokens,
+				});
+				terminateChild(FAILURE_KIND.TOKEN_BUDGET);
+				return;
+			}
+		}
 		const message = event?.message ?? null;
 		const step = stepRunawayTurnTracking({
 			streak: runawayStreak,
@@ -1059,7 +1169,7 @@ function onNoChangeTimeout() {
 		terminateChild(porcelain.error);
 		return;
 	}
-	if (porcelain.value !== gitContext.baseline) {
+	if (worktreeChangedSinceBaseline(porcelain)) {
 		health = updateHealth(health, {
 			changeDetectedAt: new Date().toISOString(),
 			lastReason: "change_detected",
@@ -1168,14 +1278,75 @@ function spawnAttempt() {
 
 function currentGitPorcelain() {
 	const command = gitContext.environment.length > 0
-		? ["env", ...gitContext.environment, "git", "status", "--porcelain"]
-		: ["git", "status", "--porcelain"];
+		? ["env", ...gitContext.environment, "git", "-c", "core.autocrlf=false", "status", "--porcelain"]
+		: ["git", "-c", "core.autocrlf=false", "status", "--porcelain"];
 	const cmd = `cd ${shellQuote(wslCwd)} && ${shellJoin(command)}`;
 	const result = runWslBashSync(cmd, { timeout: 60000 });
 	if (result.status !== 0 || result.error) {
 		return { ok: false, error: "git_status_failed" };
 	}
-	return { ok: true, value: result.stdout };
+	return { ok: true, value: result.stdout, paths: parsePorcelainPaths(result.stdout) };
+}
+
+// Real (non-line-ending) changes: unstaged and staged diffs that ignore CR at
+// end of line, plus untracked files. A CRLF working tree over LF blobs must not
+// count as dirty.
+function currentGitRealChangedPaths() {
+	const gitFor = (args) => (gitContext.environment.length > 0
+		? ["env", ...gitContext.environment, "git", "-c", "core.autocrlf=false", ...args]
+		: ["git", "-c", "core.autocrlf=false", ...args]);
+	// --numstat is required: git 2.34 prints --name-only output even when every
+	// hunk is an EOL-only difference, so --ignore-cr-at-eol cannot filter it.
+	const probes = [
+		gitFor(["diff", "--ignore-cr-at-eol", "--numstat", "-z"]),
+		gitFor(["diff", "--cached", "--ignore-cr-at-eol", "--numstat", "-z"]),
+	];
+	const cmd = `cd ${shellQuote(wslCwd)} && ${probes.map((probe) => shellJoin(probe)).join(" ; ")} ; ${shellJoin(gitFor(["ls-files", "--others", "--exclude-standard", "-z"]))}`;
+	const result = runWslBashSync(cmd, { timeout: 60000 });
+	if (result.status !== 0 || result.error) {
+		return { ok: false, error: "git_status_failed" };
+	}
+	const paths = [...new Set(parseNumstatPaths(result.stdout).map((path) => path.replaceAll("\\", "/")))];
+	return { ok: true, paths };
+}
+
+// Parse NUL-separated `git diff --numstat -z` output into changed paths.
+// Records are "added	deleted	path" or "added	deleted	 old new" for renames.
+function parseNumstatPaths(text) {
+	const tokens = String(text ?? "").split("\0");
+	const paths = [];
+	for (let index = 0; index < tokens.length; index++) {
+		const token = tokens[index];
+		if (token === "") continue;
+		if (token.includes("\t")) {
+			const path = token.slice(token.lastIndexOf("\t") + 1);
+			if (path !== "") paths.push(path);
+			continue;
+		}
+		// Rename: the token that held tab-separated counts was empty, so the next
+		// two tokens are the old and the new path.
+		const next = tokens[index + 2];
+		if (next) {
+			paths.push(next);
+			index += 2;
+		}
+	}
+	return paths;
+}
+
+// Stable fingerprint of the current worktree state, used to detect "no new work"
+// between consecutive tool calls.
+function worktreeSignature(porcelain) {
+	const paths = porcelain.paths ?? parsePorcelainPaths(porcelain.value);
+	return createHash("sha256").update(`${normalizedPathKey(paths)}|${porcelain.value ?? ""}`).digest("hex");
+}
+
+// True when the worktree differs from the attempt-1 baseline by a real change.
+function worktreeChangedSinceBaseline(porcelain) {
+	if (porcelain.paths && gitContext.baselinePaths) {
+		return !samePathSet(porcelain.paths, gitContext.baselinePaths);
+	}
+	return porcelain.value !== gitContext.baseline;
 }
 
 function currentGitChangedPaths() {
@@ -1261,6 +1432,10 @@ async function onChildClose(code, signal) {
 	noChangeTimer = null;
 
 	const protocol = evaluateProtocol(attemptProtocol);
+	// A runtime that exhausted its own provider retries leaves a balanced event
+	// stream, so the protocol check alone cannot explain the failure. Prefer the
+	// provider evidence so the run is not misattributed to the worker.
+	const providerFailure = providerFailureEvidence(protocol);
 	let classification = classifyChildExit({
 		exitCode: code,
 		signal,
@@ -1270,9 +1445,17 @@ async function onChildClose(code, signal) {
 		timedOut,
 		spawnFailed,
 		protocolComplete: protocol.complete,
+		providerFailure,
 	});
 	finalProtocol = protocol;
 	lastClassification = classification;
+
+	health = updateHealth(health, {
+		providerRetryCount: protocol.autoRetryStartCount ?? 0,
+		providerRetryFailureCount: protocol.autoRetryFailureCount ?? 0,
+		providerErrorText: protocol.providerErrorText ?? null,
+		now: Date.now(),
+	});
 
 	attempts[attempts.length - 1] = {
 		...attempts[attempts.length - 1],
@@ -1303,7 +1486,7 @@ async function onChildClose(code, signal) {
 	}
 	if (transportMode === "inline" && finalText.trim() === "task_integrity_mismatch") {
 		const porcelainResult = currentGitPorcelain();
-		if (!porcelainResult.ok || porcelainResult.value !== gitContext.baseline || options.noTools || inlineFallbackUsed) {
+		if (!porcelainResult.ok || worktreeChangedSinceBaseline(porcelainResult) || options.noTools || inlineFallbackUsed) {
 			finalize(STATUS.FAILED, "task_integrity_mismatch", "inline_integrity_fallback_unavailable", porcelainResult.ok ? porcelainResult.value : undefined);
 			return;
 		}
@@ -1327,7 +1510,7 @@ async function onChildClose(code, signal) {
 	// A verification command must not supply the change the worker was required to make.
 	if (classification.kind === "completed" && options.requireChange) {
 		const beforeGates = currentGitPorcelain();
-		if (!beforeGates.ok || beforeGates.value === gitContext.baseline) {
+		if (!beforeGates.ok || !worktreeChangedSinceBaseline(beforeGates)) {
 			const reason = beforeGates.ok ? "required_change_missing" : beforeGates.error;
 			lastClassification = {
 				kind: "failed", reason, terminalStatus: STATUS.FAILED,
@@ -1420,7 +1603,7 @@ async function onChildClose(code, signal) {
 			finalize(STATUS.FAILED, porcelainResult.error, "git_status_failed");
 			return;
 		}
-		if (porcelainResult.value !== gitContext.baseline) {
+		if (worktreeChangedSinceBaseline(porcelainResult)) {
 			lastClassification = {
 				kind: "failed",
 				reason: "read_only_violation",
@@ -1449,7 +1632,7 @@ async function onChildClose(code, signal) {
 			finalize(STATUS.FAILED, porcelainResult.error, "git_status_failed");
 			return;
 		}
-		if (porcelainResult.value === gitContext.baseline) {
+		if (!worktreeChangedSinceBaseline(porcelainResult)) {
 			lastClassification = {
 				kind: "failed",
 				reason: "required_change_missing",
@@ -1487,7 +1670,7 @@ async function onChildClose(code, signal) {
 		return;
 	}
 	const porcelain = porcelainResult.value;
-	const worktreeMatchesBaseline = porcelain === gitContext.baseline;
+	const worktreeMatchesBaseline = !worktreeChangedSinceBaseline(porcelainResult);
 	const restartDecision = decideRestart({
 		kind: classification.kind,
 		worktreeMatchesBaseline,
@@ -1517,6 +1700,49 @@ async function onChildClose(code, signal) {
 	finalize(terminal, `${classification.kind}:${restartDecision.reason}`, restartDecision.reason, worktreeDiff);
 }
 
+// Preserve unfinished worker edits. Written for every terminal status whose
+// worktree is dirty, so an interrupted or killed run keeps a reviewable patch
+// next to its summary instead of only a porcelain listing.
+function writeCandidatePatch(status, reason) {
+	const patchPath = join(outDir, "candidate.patch");
+	const gitFor = (args) => (gitContext.environment.length > 0
+		? ["env", ...gitContext.environment, "git", "-c", "core.autocrlf=false", ...args]
+		: ["git", "-c", "core.autocrlf=false", ...args]);
+	const diffResult = runWslBashSync(
+		`cd ${shellQuote(wslCwd)} && ${shellJoin(gitFor(["diff", "--binary"]))}`,
+		{ timeout: 60000, maxBuffer: 64 * 1024 * 1024 },
+	);
+	if (diffResult.status !== 0 || diffResult.error) return null;
+	const untrackedResult = runWslBashSync(
+		`cd ${shellQuote(wslCwd)} && ${shellJoin(gitFor(["ls-files", "--others", "--exclude-standard"]))}`,
+		{ timeout: 60000 },
+	);
+	const diff = String(diffResult.stdout ?? "");
+	const untracked = untrackedResult.status === 0
+		? String(untrackedResult.stdout ?? "").split(/\r?\n/).map((line) => line.trim()).filter(Boolean)
+		: [];
+	if (diff.trim() === "" && untracked.length === 0) return null;
+	const header = [
+		"# prime-agent-delegate candidate patch",
+		`# runId: ${runId}`,
+		`# status: ${status}`,
+		`# terminalReason: ${reason}`,
+		`# generatedAt: ${new Date().toISOString()}`,
+		"# Tracked changes: `git apply --binary candidate.patch`.",
+		"# Untracked files are listed only; add them manually.",
+		"",
+	].join("\n");
+	const untrackedBlock = untracked.length > 0
+		? `\n# untracked files (not included in this patch):\n${untracked.map((path) => `#   ${path}`).join("\n")}\n`
+		: "";
+	try {
+		writeFileSync(patchPath, `${header}${diff}${untrackedBlock}`, "utf8");
+	} catch {
+		return null;
+	}
+	return patchPath;
+}
+
 function finalize(status, reason, decisionReason, worktreeDiff) {
 	if (finalized) return;
 	// Interrupts finalize synchronously, before the killed gate's close callback.
@@ -1538,11 +1764,32 @@ function finalize(status, reason, decisionReason, worktreeDiff) {
 	clearTimeout(idleTimer);
 	idleTimer = null;
 
+	// Recompute from the accumulated events: the interrupt path never reaches
+	// onChildClose, so the snapshot taken at startup would otherwise be reported.
+	finalProtocol = evaluateProtocol(attemptProtocol);
+
 	terminalStatus = status;
 	terminalReason = reason;
 	finalExitCode = status === STATUS.COMPLETED ? 0 : 1;
 	health = recordTerminal(health, { status, reason });
 	flushHealth();
+
+	// Capture the worktree on every terminal path, including interrupts and
+	// watchdog kills, so unfinished worker edits stay auditable.
+	let worktreeChangedPaths = [];
+	let candidatePatchPath = null;
+	if (worktreeDiff === undefined) {
+		const captured = currentGitPorcelain();
+		if (captured.ok && worktreeChangedSinceBaseline(captured)) {
+			worktreeDiff = captured.value;
+			worktreeChangedPaths = captured.paths ?? parsePorcelainPaths(captured.value);
+		}
+	} else if (typeof worktreeDiff === "string" && worktreeDiff.trim() !== "") {
+		worktreeChangedPaths = parsePorcelainPaths(worktreeDiff);
+	}
+	if (typeof worktreeDiff === "string" && worktreeDiff.trim() !== "") {
+		candidatePatchPath = writeCandidatePatch(status, reason);
+	}
 
 	// Marker for later worktree cleanup. Written after all Git checks and
 	// diff capture so it never affects read-only or allowlist validation.
@@ -1581,6 +1828,20 @@ function finalize(status, reason, decisionReason, worktreeDiff) {
 		noChangeTimeoutMs,
 		noChangeMaxToolCalls,
 		repeatedToolFailureLimit,
+		maxTotalTokens,
+		totalTokens: health.totalTokens ?? 0,
+		attemptTokens: health.attemptTokens ?? 0,
+		lastTurnTokens: health.lastTurnTokens ?? null,
+		tokenUsage: {
+			input: health.totalTokenInput ?? 0,
+			output: health.totalTokenOutput ?? 0,
+			cacheRead: health.totalTokenCacheRead ?? 0,
+			cacheWrite: health.totalTokenCacheWrite ?? 0,
+			total: health.totalTokens ?? 0,
+			cost: health.totalCost ?? null,
+		},
+		stallToolCallsLimit,
+		stallToolCalls,
 		taskChunkMaxBytes,
 		stagedContext: stagedContext
 			? {
@@ -1615,6 +1876,7 @@ function finalize(status, reason, decisionReason, worktreeDiff) {
 		transport,
 		protocolComplete: finalProtocol.complete,
 		protocol: finalProtocol,
+		providerFailure: providerFailureEvidence(finalProtocol),
 		requireChange: options.requireChange,
 		allowedChanges: options.allowedChanges,
 		unauthorizedChanges: finalUnauthorizedChanges,
@@ -1624,8 +1886,11 @@ function finalize(status, reason, decisionReason, worktreeDiff) {
 		parseErrors,
 		finalText,
 		worktreeDiff,
+		worktreeChangedPaths,
+		partialWorktreePreserved: Boolean(candidatePatchPath),
 		healthPath,
-		artifacts: { eventsPath, stderrPath, summaryPath, auditSummaryPath, workerPromptPath, healthPath, runManifestPath, ...(stagedContext ? { stagedContextManifestPath: join(stagedContext.contextDir, "manifest.json") } : {}) },
+		candidatePatchPath,
+		artifacts: { eventsPath, stderrPath, summaryPath, auditSummaryPath, workerPromptPath, healthPath, runManifestPath, ...(candidatePatchPath ? { candidatePatchPath } : {}), ...(stagedContext ? { stagedContextManifestPath: join(stagedContext.contextDir, "manifest.json") } : {}) },
 	};
 	writeFileSync(summaryPath, `${JSON.stringify(summary, null, 2)}\n`, "utf8");
 	let pendingStreams = 2;

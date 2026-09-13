@@ -620,6 +620,174 @@ test("--transport invalid exits with code 2 before creating out-dir", () => {
 	assert.equal(existsSync(outDir), false);
 });
 
+test("provider retries that never recover are attributed to the provider", () => {
+	// The event stream of this scenario is complete and balanced. Only the
+	// auto_retry events show that the provider, not the worker, failed.
+	const cwd = createRepo();
+	const outDir = join(cwd, ".prime-delegate", "runs", "provider-retry-exhausted");
+	const result = runDelegate({ cwd, outDir, scenario: "provider-retry-exhausted", prompt: "provider retries" });
+	const summary = json(join(outDir, "summary.json"));
+	assert.equal(summary.protocolComplete, true, JSON.stringify(summary.protocol));
+	assert.equal(summary.terminalReason, "provider_error");
+	assert.equal(summary.failureClass, "provider");
+	assert.equal(summary.failureOwner, "provider");
+	assert.equal(summary.protocol.autoRetryStartCount, 3);
+	assert.equal(summary.protocol.autoRetryFailureCount, 3);
+	assert.match(summary.providerFailure.detail, /MissingSessionID/);
+	// Provider faults are classified but stay non-restartable by contract.
+	assert.equal(summary.status, "failed");
+	assert.equal(summary.restartCount, 0);
+});
+
+test("token totals are recorded in the summary and audit", () => {
+	const cwd = createRepo();
+	const outDir = join(cwd, ".prime-delegate", "runs", "usage-turns");
+	const result = runDelegate({ cwd, outDir, scenario: "usage-turns", prompt: "usage turns" });
+	assert.equal(result.status, 0, result.stderr);
+	const summary = json(join(outDir, "summary.json"));
+	assert.equal(summary.totalTokens, 3 * 1215);
+	assert.equal(summary.tokenUsage.total, 3 * 1215);
+	assert.equal(summary.tokenUsage.input, 3000);
+	assert.equal(summary.tokenUsage.output, 600);
+	assert.equal(summary.lastTurnTokens, 1215);
+	assert.equal(summary.maxTotalTokens, null);
+});
+
+test("--max-total-tokens stops the run once the budget is spent", () => {
+	const cwd = createRepo();
+	const outDir = join(cwd, ".prime-delegate", "runs", "token-budget");
+	const result = runDelegate({
+		cwd,
+		outDir,
+		scenario: "usage-turns",
+		prompt: "usage turns with a budget",
+		args: ["--max-total-tokens", "2000"],
+	});
+	assert.equal(result.status, 1, result.stderr);
+	const summary = json(join(outDir, "summary.json"));
+	assert.equal(summary.terminalReason, "token_budget_exhausted");
+	assert.equal(summary.failureClass, "budget");
+	assert.equal(summary.failureOwner, "delegate_skill");
+	assert.equal(summary.maxTotalTokens, 2000);
+	assert.ok(summary.totalTokens >= 2000);
+});
+
+test("--stall-tool-calls stops a worker that stops making new changes", () => {
+	const cwd = createRepo();
+	const outDir = join(cwd, ".prime-delegate", "runs", "stall-after-change");
+	const result = runDelegate({
+		cwd,
+		outDir,
+		scenario: "stall-after-change",
+		prompt: "change once, then only read",
+		args: [
+			"--stall-tool-calls", "3",
+			"--delegation-mode", "implement",
+			"--autonomous",
+			"--require-change",
+			"--allow-change", "fake-prime-output.txt",
+			"--autonomous-gate", "true",
+		],
+	});
+	assert.equal(result.status, 1, result.stderr);
+	const summary = json(join(outDir, "summary.json"));
+	assert.equal(summary.terminalReason, "stall_no_change");
+	assert.equal(summary.failureClass, "no_progress");
+	assert.equal(summary.failureOwner, "prime_agent");
+	assert.equal(summary.stallToolCallsLimit, 3);
+	assert.equal(summary.stallToolCalls, 3);
+	// The change made before the stall must survive.
+	assert.equal(existsSync(join(cwd, "fake-prime-output.txt")), true);
+});
+
+test("an interrupted run keeps its unfinished worktree changes", async () => {
+	const cwd = createRepo();
+	const outDir = join(cwd, ".prime-delegate", "runs", "interrupted-with-changes");
+	const promptFile = join(mkdtempSync(join(tmpdir(), "prime-delegate-task-")), "task.md");
+	writeFileSync(promptFile, "change then hang", "utf8");
+	const child = spawn(process.execPath, [
+		DELEGATE,
+		"--wsl-mode",
+		"--cwd", cwd,
+		"--prompt-file", promptFile,
+		"--out-dir", outDir,
+		"--timeout-ms", "20000",
+		"--startup-grace-ms", "5000",
+		"--idle-timeout-ms", "8000",
+		"--max-infra-restarts", "0",
+		"--delegation-mode", "implement",
+		"--autonomous",
+		"--require-change",
+		"--allow-change", "fake-prime-output.txt",
+		"--autonomous-gate", "true",
+	], {
+		encoding: "utf8",
+		env: {
+			...process.env,
+			GIT_DIR: undefined,
+			GIT_WORK_TREE: undefined,
+			PRIME_AGENT_DELEGATE_TEST_MODE: "1",
+			PRIME_AGENT_DELEGATE_TEST_EXEC: FAKE_PRIME,
+			PRIME_AGENT_DELEGATE_FAKE_SCENARIO: "change-then-hang",
+		},
+		stdio: ["ignore", "pipe", "pipe"],
+	});
+	const exited = new Promise((resolveExit) => child.on("close", (code, signal) => resolveExit({ code, signal })));
+	const healthPath = join(outDir, "health.json");
+	const deadline = Date.now() + 15000;
+	while (!existsSync(healthPath) && Date.now() < deadline) {
+		await new Promise((tick) => setTimeout(tick, 100));
+	}
+	// Wait until the partial change is on disk before interrupting.
+	const changed = join(cwd, "fake-prime-output.txt");
+	while (!existsSync(changed) && Date.now() < deadline) {
+		await new Promise((tick) => setTimeout(tick, 100));
+	}
+	assert.equal(existsSync(changed), true, "partial change should exist before SIGINT");
+	child.kill("SIGINT");
+	const result = await exited;
+	assert.equal(result.code, 1, `exit code, signal=${result.signal}`);
+
+	const summary = json(join(outDir, "summary.json"));
+	// The existing interrupt contract must not change.
+	assert.equal(summary.status, "failed");
+	assert.equal(summary.terminalReason, "interrupted");
+	assert.equal(summary.failureClass, "process");
+	assert.equal(summary.failureOwner, "environment");
+	// New guarantee: the unfinished diff is captured, not dropped.
+	assert.match(summary.worktreeDiff ?? "", /fake-prime-output\.txt/);
+	assert.ok(summary.worktreeChangedPaths.includes("fake-prime-output.txt"));
+	assert.equal(summary.partialWorktreePreserved, true);
+	const patchPath = join(outDir, "candidate.patch");
+	assert.equal(existsSync(patchPath), true);
+	assert.match(readFileSync(patchPath, "utf8"), /fake-prime-output\.txt|Untracked|prime-agent-delegate candidate patch/);
+	assert.ok(summary.artifacts.candidatePatchPath);
+	assert.equal(existsSync(changed), true);
+});
+
+test("a CRLF working tree over LF blobs is not a change", () => {
+	const cwd = createRepo();
+	// Simulate the Windows checkout: CRLF on disk, LF in the index.
+	const env = { ...process.env, GIT_DIR: undefined, GIT_WORK_TREE: undefined };
+	writeFileSync(join(cwd, "crlf.txt"), "line one\r\nline two\r\n", "utf8");
+	spawnSync("git", ["add", "crlf.txt"], { cwd, env });
+	spawnSync("git", [
+		"-c", "core.autocrlf=false",
+		"update-index", "--cacheinfo", "100644", spawnSync("git", ["hash-object", "-w", "--stdin"], { cwd, env, input: "line one\nline two\n", encoding: "utf8" }).stdout.trim(), "crlf.txt",
+	], { cwd, env });
+	spawnSync("git", ["commit", "-q", "-m", "crlf fixture"], { cwd, env });
+	assert.match(spawnSync("git", ["status", "--porcelain"], { cwd, env, encoding: "utf8" }).stdout, /crlf\.txt/);
+
+	// --require-change must accept this worktree as clean.
+	const outDir = join(cwd, ".prime-delegate", "runs", "crlf-clean");
+	const result = runDelegate({ cwd, outDir, scenario: "no-change", prompt: "crlf baseline", args: ["--require-change", "--autonomous", "--autonomous-gate", "true", "--delegation-mode", "implement"] });
+	assert.notEqual(result.status, 2, result.stderr);
+	assert.doesNotMatch(result.stderr ?? "", /requires a clean delegated worktree/);
+	const summary = json(join(outDir, "summary.json"));
+	assert.equal(summary.terminalReason, "required_change_missing", JSON.stringify({ terminalReason: summary.terminalReason, diff: summary.worktreeDiff }));
+	assert.equal(summary.worktreeDiff, undefined);
+});
+
 test("--prepare-command forwards transport and watchdog limits, including zero", () => {
 	const cwd = createRepo();
 	const outDir = join(cwd, ".prime-delegate", "runs", "prepare-cli");

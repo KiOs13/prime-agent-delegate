@@ -49,7 +49,11 @@ git -c core.autocrlf=false -c core.eol=lf worktree add -b codex/prime-agent-<slu
    precedence. This avoids CRLF-only differences when WSL and Windows have
    different `core.autocrlf` settings. Do not normalize existing files or
    ignore real diffs to pass the clean-tree check. Never let Prime and Codex
-   edit the same worktree concurrently.
+   edit the same worktree concurrently. This repository ships a
+   `.gitattributes` with `* text=auto eol=lf` so a Windows checkout stays
+   LF; the launcher also compares worktree states as parsed path sets and
+   ignores CR-at-EOL-only differences, so an accidental CRLF checkout no
+   longer fails `--require-change`.
 6. Keep the task file outside the delegated worktree, under
    `C:\Project-Prime\runs\<project>\` next to that project's run folders
    (for example `C:\Project-Prime\runs\Prime-agent-delegate\smoke-task.md`),
@@ -74,7 +78,11 @@ overrides this location.
 
 8. Run the emitted command with `wsl bash -lc`.
 9. Read `summary.json` and `audit-summary.json` first. Query `events.jsonl` only
-   with targeted filters when compact evidence is insufficient.
+   with targeted filters when compact evidence is insufficient. Check
+   `summary.protocolComplete` together with `summary.protocol.incompleteReasons`,
+   and treat `summary.providerFailure` as provider cause, not worker cause. When
+   `summary.partialWorktreePreserved` is true, review the preserved
+   `candidate.patch` before discarding the run.
 10. Prime may run focused checks for its bounded change, but must leave the full
    integration and regression suites to Codex after the worker session exits.
 11. Inspect the complete diff and rerun every acceptance check independently.
@@ -238,7 +246,8 @@ Identify and remove stale delegated worktrees:
 
 ```powershell
 node <skill-dir>\scripts\cleanup-worktrees.mjs `
-  [--project <name>] [--min-age-hours <N>] [--apply] [--delete-branches]
+  [--project <name>] [--min-age-hours <N>] [--apply] [--prune]
+  [--delete-branches] [--report-unmarked]
 ```
 
 A worktree is a cleanup candidate only when all of these hold:
@@ -256,6 +265,24 @@ deletion requires the explicit `--delete-branches` flag and uses only
 `git branch -d` (merged-only); unmerged branches stay with a warning.
 Always review the dry-run output before `--apply`.
 
+Run this script with **Windows Git** (the same Git that registered the
+worktrees). Under WSL/Linux Git:
+
+- the recorded `gitdir` for each worktree is a Windows path
+  (`C:/Project/.../.git/worktrees/<slug>`), which Linux Git cannot follow;
+- `git worktree prune` then proposes removing every live worktree's admin
+  directory.
+
+Therefore `--apply` refuses to run on a non-Windows Git unless `--force` is
+passed, and `git worktree prune` only runs with the explicit `--prune` flag.
+A missing worktrees root now exits 2 instead of reporting a silent empty run,
+and an unresolvable `gitdir` is reported as `gitdir_unresolvable` instead of
+being skipped. Use `--report-unmarked` to list worktrees with no completion
+marker (these are never deleted). A run that is `running` with a dead process
+and no `summary.json` is reported as stale; use
+`node <skill-dir>\scripts\reconcile-runs.mjs --runs-root <dir>` (dry-run by
+default, `--apply` marks such runs `abandoned` in `health.json` only).
+
 ## Watchdog
 
 Defaults:
@@ -271,6 +298,8 @@ Defaults:
 | `--no-change-max-tool-calls` | 80 |
 | `--repeated-tool-failure-limit` | 8 |
 | `--runaway-turns-limit` | 2 (0 = disabled) |
+| `--stall-tool-calls` | 0 (disabled) |
+| `--max-total-tokens` | disabled |
 | `--task-part-bytes` | 600 |
 | `--inline-task-bytes` | 1024 |
 | `--autonomous-max-continuations` | 3 |
@@ -291,6 +320,34 @@ SIGINT/SIGTERM received by the launcher finalize the run immediately as
 `status: "failed"`, `terminalReason: "interrupted"`, kill the worker process
 tree, and write the full artifact set (summary, audit, run manifest,
 terminal health) — no stale `running` health.json is left behind.
+An interrupted or killed run also keeps its unfinished edits: the launcher
+captures `summary.worktreeDiff` plus `summary.worktreeChangedPaths`, writes
+`candidate.patch`, and sets `summary.partialWorktreePreserved`. The worktree
+itself is never reverted. Apply the patch with
+`git apply --binary candidate.patch` from the delegated cwd; untracked files are
+listed in the patch header, not included. `summary.protocol` is recomputed at
+finalize time, so interrupted runs no longer report an all-zero protocol.
+`--stall-tool-calls <N>` stops a run that has already changed the worktree but
+then spends N consecutive tool calls without a further change
+(`stall_no_change`, `no_progress`, owned by `prime_agent`, no restart). `0`
+disables it. `--max-total-tokens <N>` stops the run when the summed
+`turn_end.message.usage.totalTokens` reaches N (`token_budget_exhausted`,
+`budget`, owned by `delegate_skill`). Token totals are always recorded in
+`summary.totalTokens`, `summary.tokenUsage` and `summary.lastTurnTokens`
+even when the limit is unset.
+Provider auto-retries are parsed from `auto_retry_start`/`auto_retry_end`. When
+the last retry fails and the run cannot continue, the outcome is attributed to
+the provider (`terminalReason: "provider_error"`, `failureClass: "provider"`,
+`failureOwner: "provider"`, `summary.providerFailure`) instead of being blamed
+on the worker. This outcome is not restarted: Prime already exhausted its own
+retry budget. A balanced event stream may contain several agent cycles
+(auto-retries, compaction, autonomous continuations); completeness requires
+balanced agent cycles and counter-`0` open turns/tools, not exactly one cycle.
+`summary.protocol.incompleteReasons` lists why an incomplete stream was refused.
+Worktree comparison is line-ending tolerant: the launcher compares parsed
+porcelain **path sets** and ignores CR-at-EOL-only differences, so a CRLF
+working tree over LF blobs (a Windows checkout) is not reported as a change and
+does not block `--require-change`.
 `--require-change` is also checked by the launcher at process completion; exit
 0 without a worktree change fails as `required_change_missing`.
 `--autonomous-max-turns <N>` is an optional explicit guard. When set, the

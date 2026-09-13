@@ -40,10 +40,16 @@ import {
 	recordProtocolParseError,
 	recordRestarting,
 	recordRepeatedToolFailure,
+	recordUsage,
+	accumulateUsage,
+	extractUsageTokens,
 	recordTerminal,
 	recordValidEvent,
+	providerFailureEvidence,
 	shouldStopForNoChange,
 	stepRunawayTurnTracking,
+	stepStallTracking,
+	tokenBudgetExceeded,
 	splitUtf8ByBytes,
 	terminalStatusFor,
 } from "../skill-source/scripts/delegate-watchdog.mjs";
@@ -368,6 +374,8 @@ test("protocol lifecycle requires complete balanced evidence", () => {
 	]) recordProtocolEvent(state, event);
 	assert.deepEqual(evaluateProtocol(state), {
 		complete: true,
+		incompleteReasons: [],
+		agentCycles: 1,
 		sessionCount: 1,
 		sessionVersion: 3,
 		agentStartCount: 1,
@@ -379,9 +387,19 @@ test("protocol lifecycle requires complete balanced evidence", () => {
 		duplicateToolStarts: 0,
 		unmatchedToolEnds: 0,
 		malformedLines: 0,
+		lastEventType: "agent_end",
+		autoRetryStartCount: 0,
+		autoRetryEndCount: 0,
+		autoRetryFailureCount: 0,
+		autoRetryMaxAttempts: 0,
+		compactionCount: 0,
+		lastAutoRetryEndSuccess: null,
+		providerErrorText: null,
 	});
 	recordProtocolParseError(state);
-	assert.equal(evaluateProtocol(state).complete, false);
+	const afterError = evaluateProtocol(state);
+	assert.equal(afterError.complete, false);
+	assert.deepEqual(afterError.incompleteReasons, ["malformed_lines"]);
 });
 
 test("protocol detects missing terminal and unmatched tools", () => {
@@ -727,5 +745,122 @@ test("health helpers: isTerminal / isInfraFailure", () => {
 	assert.equal(isInfraFailure(FAILURE_KIND.STARTUP_TIMEOUT), true);
 	assert.equal(isInfraFailure(FAILURE_KIND.IDLE_TIMEOUT), true);
 	assert.equal(isInfraFailure(FAILURE_KIND.EXIT_BEFORE_FIRST_EVENT), true);
+	// Provider faults are classified but intentionally not retried by the delegate:
+	// the runtime already exhausted its own retry budget.
+	assert.equal(isInfraFailure(FAILURE_KIND.PROVIDER_ERROR), false);
 	assert.equal(isInfraFailure("failed"), false);
+});
+
+test("protocol accepts several balanced agent cycles from retries and compaction", () => {
+	// Regression: a run that auto-retried three times and compacted its context
+	// still has a complete, balanced event stream. Requiring exactly one agent
+	// cycle used to report it as protocol_incomplete.
+	const state = createProtocolState();
+	recordProtocolEvent(state, { type: "session", version: 3 });
+	for (let cycle = 0; cycle < 4; cycle++) {
+		recordProtocolEvent(state, { type: "auto_retry_start", attempt: cycle + 1, maxAttempts: 4 });
+		recordProtocolEvent(state, { type: "agent_start" });
+		recordProtocolEvent(state, { type: "turn_start" });
+		recordProtocolEvent(state, { type: "turn_end" });
+		recordProtocolEvent(state, { type: "agent_end" });
+		recordProtocolEvent(state, { type: "auto_retry_end", attempt: cycle + 1, success: cycle === 3 });
+		if (cycle === 2) recordProtocolEvent(state, { type: "compaction_end" });
+	}
+	const result = evaluateProtocol(state);
+	assert.equal(result.complete, true);
+	assert.deepEqual(result.incompleteReasons, []);
+	assert.equal(result.agentCycles, 4);
+	assert.equal(result.autoRetryStartCount, 4);
+	assert.equal(result.compactionCount, 1);
+	assert.equal(providerFailureEvidence(result), null);
+});
+
+test("protocol reports explicit incomplete reasons", () => {
+	const state = createProtocolState();
+	recordProtocolEvent(state, { type: "session", version: 3 });
+	recordProtocolEvent(state, { type: "agent_start" });
+	recordProtocolEvent(state, { type: "turn_start" });
+	recordProtocolEvent(state, { type: "tool_execution_start", toolCallId: "call-1" });
+	const result = evaluateProtocol(state);
+	assert.equal(result.complete, false);
+	assert.deepEqual(result.incompleteReasons, ["unbalanced_agent_cycles", "unbalanced_turns", "open_tool_calls"]);
+	assert.equal(result.lastEventType, "tool_execution_start");
+});
+
+test("provider evidence requires the last retry to have failed", () => {
+	const failed = createProtocolState();
+	recordProtocolEvent(failed, { type: "session", version: 3 });
+	recordProtocolEvent(failed, { type: "agent_start" });
+	recordProtocolEvent(failed, { type: "auto_retry_start", attempt: 3, maxAttempts: 3, errorMessage: "400 Provider error 400: MissingSessionID" });
+	recordProtocolEvent(failed, { type: "auto_retry_end", attempt: 3, success: false, finalError: "400 Provider error 400: MissingSessionID" });
+	const evidence = providerFailureEvidence(evaluateProtocol(failed));
+	assert.equal(evidence.reason, "provider_error");
+	assert.equal(evidence.maxAttempts, 3);
+	assert.match(evidence.detail, /MissingSessionID/);
+
+	// A recovered retry must NOT be reported as a provider failure.
+	const recovered = createProtocolState();
+	recordProtocolEvent(recovered, { type: "session", version: 3 });
+	recordProtocolEvent(recovered, { type: "auto_retry_start", attempt: 1, maxAttempts: 3, errorMessage: "503 unavailable" });
+	recordProtocolEvent(recovered, { type: "auto_retry_end", attempt: 1, success: false, finalError: "503 unavailable" });
+	recordProtocolEvent(recovered, { type: "auto_retry_start", attempt: 2, maxAttempts: 3 });
+	recordProtocolEvent(recovered, { type: "auto_retry_end", attempt: 2, success: true });
+	recordProtocolEvent(recovered, { type: "agent_start" });
+	recordProtocolEvent(recovered, { type: "agent_end" });
+	const recoveredResult = evaluateProtocol(recovered);
+	assert.equal(recoveredResult.autoRetryFailureCount, 1);
+	assert.equal(providerFailureEvidence(recoveredResult), null);
+});
+
+test("provider failure is attributed to the provider, not the worker", () => {
+	const classification = classifyChildExit({
+		exitCode: 0,
+		protocolComplete: true,
+		providerFailure: { reason: "provider_error", detail: "400 MissingSessionID" },
+	});
+	// Kind stays "failed" so the non-restartable contract is preserved.
+	assert.equal(classification.kind, "failed");
+	assert.equal(classification.reason, "provider_error");
+	assert.equal(classification.failureClass, "provider");
+	assert.equal(classification.failureOwner, "provider");
+	assert.equal(classification.terminalStatus, STATUS.FAILED);
+});
+
+test("token budget and stall conditions have their own owners", () => {
+	const budget = classifyChildExit({ exitCode: null, timedOut: false, watchdogCondition: FAILURE_KIND.TOKEN_BUDGET });
+	assert.equal(budget.failureClass, "budget");
+	assert.equal(budget.failureOwner, "delegate_skill");
+	const stall = classifyChildExit({ exitCode: null, timedOut: false, watchdogCondition: FAILURE_KIND.STALL_NO_CHANGE });
+	assert.equal(stall.failureClass, "no_progress");
+	assert.equal(stall.failureOwner, "prime_agent");
+});
+
+test("usage extraction and accumulation sum turn tokens", () => {
+	assert.equal(extractUsageTokens({ type: "turn_end" }), null);
+	assert.deepEqual(extractUsageTokens({ message: { usage: { input: 12043, output: 7769, cacheRead: 1, cacheWrite: 2, totalTokens: 19815, cost: 0.5 } } }), {
+		input: 12043, output: 7769, cacheRead: 1, cacheWrite: 2, totalTokens: 19815, cost: 0.5,
+	});
+	// totalTokens wins when present; otherwise the parts are summed.
+	assert.equal(extractUsageTokens({ usage: { input: 3, output: 4 } }).totalTokens, 7);
+	assert.deepEqual(accumulateUsage({ input: 1, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: 2, cost: null }, { input: 2, output: 3, cacheRead: 0, cacheWrite: 0, totalTokens: 5, cost: null }).totalTokens, 7);
+
+	const health = recordUsage(recordUsage(createHealth({}), { totalTokens: 100, input: 60, output: 40 }), { totalTokens: 7, input: 3, output: 4 });
+	assert.equal(health.totalTokens, 107);
+	assert.equal(health.attemptTokens, 107);
+	assert.equal(health.lastTurnTokens, 7);
+	assert.equal(health.totalTokenInput, 63);
+});
+
+test("stall tracking counts tool calls with no new work and resets on change", () => {
+	assert.deepEqual(stepStallTracking({ stall: 0, limit: 3, toolCall: true }), { stall: 1, stop: false, reason: "growing" });
+	assert.deepEqual(stepStallTracking({ stall: 2, limit: 3, toolCall: true }), { stall: 3, stop: true, reason: "limit_reached" });
+	assert.deepEqual(stepStallTracking({ stall: 7, limit: 3, changed: true }), { stall: 0, stop: false, reason: "reset" });
+	// limit 0 disables the watchdog entirely.
+	assert.deepEqual(stepStallTracking({ stall: 99, limit: 0, toolCall: true }), { stall: 0, stop: false, reason: "disabled" });
+});
+
+test("token budget is opt-in and compares cumulatively", () => {
+	assert.equal(tokenBudgetExceeded({ maxTotalTokens: null, totalTokens: 10 ** 9 }), false);
+	assert.equal(tokenBudgetExceeded({ maxTotalTokens: 100, totalTokens: 99 }), false);
+	assert.equal(tokenBudgetExceeded({ maxTotalTokens: 100, totalTokens: 100 }), true);
 });

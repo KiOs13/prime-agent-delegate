@@ -20,6 +20,17 @@ const cwdIndex = args.indexOf("--cwd");
 const cwd = cwdIndex >= 0 ? args[cwdIndex + 1] : null;
 function makeChange() {
 	if (["no-change", "hang-after-prompt", "hang-with-descendant"].includes(scenario)) return;
+	if (scenario === "change-then-hang") {
+		// Partial work, then hang: used to prove an interrupted run keeps its diff.
+		if (cwd && existsSync(cwd)) {
+			writeFileSync(
+				join(cwd, process.env.PRIME_AGENT_DELEGATE_FAKE_CHANGE ?? "fake-prime-output.txt"),
+				"partial work before interrupt\n",
+				"utf8",
+			);
+		}
+		return;
+	}
 	if (!(args.includes("--autonomous") || process.env.PRIME_AGENT_DELEGATE_FAKE_FORCE_CHANGE === "1") || !cwd || !existsSync(cwd)) return;
 	writeFileSync(
 		join(cwd, process.env.PRIME_AGENT_DELEGATE_FAKE_CHANGE ?? "fake-prime-output.txt"),
@@ -90,6 +101,55 @@ function emitScenario({ includeSession = true } = {}) {
 				result: { content: [{ type: "text", text: "Kernel has been shut down" }], details: { durationMs: index } },
 				isError: true,
 			});
+		}
+		return;
+	}
+	if (scenario === "provider-retry-exhausted") {
+		// Balanced stream, exit zero: only the auto_retry events reveal the fault.
+		if (includeSession) emit({ type: "session", version: 3 });
+		const providerError = "400 Provider error 400: MissingSessionID";
+		for (let attempt = 1; attempt <= 3; attempt++) {
+			emit({ type: "auto_retry_start", attempt, maxAttempts: 3, delayMs: 500, errorMessage: providerError });
+			emit({ type: "agent_start" });
+			emit({ type: "turn_start", turn: attempt });
+			emit({ type: "turn_end", turn: attempt, message: { role: "assistant", content: [], usage: { input: 100, output: 10, totalTokens: 110 } } });
+			emit({ type: "agent_end", messages: [] });
+			emit({ type: "auto_retry_end", attempt, success: false, finalError: providerError });
+		}
+		return;
+	}
+	if (scenario === "usage-turns") {
+		if (includeSession) emit({ type: "session", version: 3 });
+		emit({ type: "agent_start" });
+		for (let turn = 1; turn <= 3; turn++) {
+			emit({ type: "turn_start", turn });
+			emit({
+				type: "turn_end",
+				turn,
+				message: {
+					role: "assistant",
+					content: [{ type: "text", text: `turn ${turn}` }],
+					usage: { input: 1000, output: 200, cacheRead: 10, cacheWrite: 5, totalTokens: 1215, cost: 0.01 },
+				},
+			});
+		}
+		emit({ type: "agent_end", messages: [] });
+		return;
+	}
+	if (scenario === "stall-after-change") {
+		if (includeSession) emit({ type: "session", version: 3 });
+		emit({ type: "agent_start" });
+		makeChange();
+		emit({ type: "turn_start", turn: 1 });
+		emit({ type: "tool_execution_start", toolCallId: "tool-change", toolName: "write" });
+		emit({ type: "tool_execution_end", toolCallId: "tool-change", toolName: "write", result: { content: "written" } });
+		emit({ type: "turn_end", turn: 1 });
+		// Then keep calling tools without touching the worktree again.
+		for (let index = 1; index <= 12; index++) {
+			emit({ type: "turn_start", turn: index + 1 });
+			emit({ type: "tool_execution_start", toolCallId: `tool-idle-${index}`, toolName: "ipython" });
+			emit({ type: "tool_execution_end", toolCallId: `tool-idle-${index}`, toolName: "ipython", result: { content: "nothing changed" } });
+			emit({ type: "turn_end", turn: index + 1 });
 		}
 		return;
 	}
@@ -173,7 +233,7 @@ if (args[args.indexOf("--mode") + 1] === "rpc") {
 					}
 					makeChange();
 					emit({ id: command.id, type: "response", command: "prompt", success: true });
-					if (scenario === "hang-after-prompt" || scenario === "hang-with-descendant") {
+					if (scenario === "change-then-hang" || scenario === "hang-after-prompt" || scenario === "hang-with-descendant") {
 						// Emit one event so the delegate sees a live agent, then hang without changes.
 						emit({ type: "turn_start" });
 						if (scenario === "hang-with-descendant") {

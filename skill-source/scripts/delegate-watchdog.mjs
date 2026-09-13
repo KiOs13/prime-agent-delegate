@@ -36,6 +36,9 @@ export const FAILURE_KIND = Object.freeze({
 	REPEATED_TOOL_FAILURE: "repeated_tool_failure",
 	MAX_TURNS_EXHAUSTED: "max_turns_exhausted",
 	RUNAWAY_TURNS: "runaway_turns",
+	TOKEN_BUDGET: "token_budget_exhausted",
+	STALL_NO_CHANGE: "stall_no_change",
+	PROVIDER_ERROR: "provider_error",
 });
 
 const ID_PATTERN = /^[A-Za-z0-9._-]{1,128}$/;
@@ -111,6 +114,13 @@ export function parsePorcelainV1Z(value) {
 	return [...new Set(paths)];
 }
 
+// Provider retry events carry the failure text inside errorMessage/finalError.
+// Keep a short, stable preview so summaries can attribute provider faults.
+function protocolErrorText(value) {
+	if (typeof value !== "string" || value.trim() === "") return null;
+	return value.replace(/\s+/g, " ").trim().slice(0, 500);
+}
+
 export function createProtocolState() {
 	return {
 		sessionCount: 0,
@@ -124,14 +134,40 @@ export function createProtocolState() {
 		duplicateToolStarts: 0,
 		unmatchedToolEnds: 0,
 		malformedLines: 0,
+		lastEventType: null,
+		autoRetryStarts: 0,
+		autoRetryEnds: 0,
+		autoRetryFailures: 0,
+		autoRetryMaxAttempts: 0,
+		lastAutoRetryEndSuccess: null,
+		providerErrorText: null,
+		compactionCount: 0,
 	};
 }
 
 export function recordProtocolEvent(state, event) {
+	state.lastEventType = event?.type ?? state.lastEventType;
 	switch (event?.type) {
 		case "session":
 			state.sessionCount++;
 			state.sessionVersion ??= event.version ?? null;
+			break;
+		case "auto_retry_start":
+			state.autoRetryStarts++;
+			state.autoRetryMaxAttempts = Math.max(state.autoRetryMaxAttempts, Number(event.maxAttempts) || 0);
+			state.providerErrorText ??= protocolErrorText(event.errorMessage);
+			break;
+		case "auto_retry_end":
+			state.autoRetryEnds++;
+			state.lastAutoRetryEndSuccess = event.success !== false;
+			if (event.success === false) {
+				state.autoRetryFailures++;
+				state.providerErrorText ??= protocolErrorText(event.finalError);
+			}
+			break;
+		case "compaction_start":
+		case "compaction_end":
+			state.compactionCount++;
 			break;
 		case "agent_start":
 			state.agentStartCount++;
@@ -163,19 +199,23 @@ export function recordProtocolParseError(state) {
 	return state;
 }
 
+// A session may legitimately run several agent cycles: provider auto-retry,
+// context compaction and autonomous continuations all close an agent cycle and
+// open a new one. Balance is what matters, not "exactly one".
 export function evaluateProtocol(state) {
-	const complete =
-		state.sessionCount === 1 &&
-		state.agentStartCount === 1 &&
-		state.agentEndCount === 1 &&
-		state.openTurns === 0 &&
-		state.turnStartCount === state.turnEndCount &&
-		state.openToolCalls.size === 0 &&
-		state.duplicateToolStarts === 0 &&
-		state.unmatchedToolEnds === 0 &&
-		state.malformedLines === 0;
+	const incompleteReasons = [];
+	if (state.sessionCount < 1) incompleteReasons.push("no_session");
+	if (state.agentStartCount < 1) incompleteReasons.push("no_agent_start");
+	if (state.agentEndCount !== state.agentStartCount) incompleteReasons.push("unbalanced_agent_cycles");
+	if (state.openTurns !== 0 || state.turnStartCount !== state.turnEndCount) incompleteReasons.push("unbalanced_turns");
+	if (state.openToolCalls.size > 0) incompleteReasons.push("open_tool_calls");
+	if (state.duplicateToolStarts > 0) incompleteReasons.push("duplicate_tool_starts");
+	if (state.unmatchedToolEnds > 0) incompleteReasons.push("unmatched_tool_ends");
+	if (state.malformedLines > 0) incompleteReasons.push("malformed_lines");
 	return {
-		complete,
+		complete: incompleteReasons.length === 0,
+		incompleteReasons,
+		agentCycles: state.agentEndCount,
 		sessionCount: state.sessionCount,
 		sessionVersion: state.sessionVersion,
 		agentStartCount: state.agentStartCount,
@@ -187,7 +227,65 @@ export function evaluateProtocol(state) {
 		duplicateToolStarts: state.duplicateToolStarts,
 		unmatchedToolEnds: state.unmatchedToolEnds,
 		malformedLines: state.malformedLines,
+		lastEventType: state.lastEventType ?? null,
+		autoRetryStartCount: state.autoRetryStarts ?? 0,
+		autoRetryEndCount: state.autoRetryEnds ?? 0,
+		autoRetryFailureCount: state.autoRetryFailures ?? 0,
+		autoRetryMaxAttempts: state.autoRetryMaxAttempts ?? 0,
+		compactionCount: state.compactionCount ?? 0,
+		lastAutoRetryEndSuccess: state.lastAutoRetryEndSuccess ?? null,
+		providerErrorText: state.providerErrorText ?? null,
 	};
+}
+
+// Terminal provider-retry evidence: the runtime gave up after exhausting its own
+// retry budget, so the failure belongs to the provider, not to the worker.
+// Requires the LAST retry to have failed: a run that retried and then recovered
+// must stay attributed to the worker's own outcome.
+export function providerFailureEvidence(protocol) {
+	if (!protocol || typeof protocol !== "object") return null;
+	if (Number(protocol.autoRetryFailureCount ?? 0) < 1) return null;
+	if (protocol.lastAutoRetryEndSuccess !== false) return null;
+	return {
+		reason: "provider_error",
+		detail: protocol.providerErrorText ?? "provider retries exhausted",
+		retryAttempts: Number(protocol.autoRetryStartCount ?? 0),
+		maxAttempts: Number(protocol.autoRetryMaxAttempts ?? 0),
+		compactionCount: Number(protocol.compactionCount ?? 0),
+	};
+}
+
+// Sum model usage from a Prime turn_end/message payload. Returns null when the
+// payload carries no usable usage block.
+export function extractUsageTokens(value) {
+	const usage = value?.usage ?? value?.message?.usage ?? null;
+	if (!usage || typeof usage !== "object") return null;
+	const num = (key) => (Number.isFinite(Number(usage[key])) ? Number(usage[key]) : 0);
+	const total = num("totalTokens") || (num("input") + num("output") + num("cacheRead") + num("cacheWrite"));
+	if (total <= 0 && !Number.isFinite(Number(usage.totalTokens))) return null;
+	return {
+		input: num("input"),
+		output: num("output"),
+		cacheRead: num("cacheRead"),
+		cacheWrite: num("cacheWrite"),
+		totalTokens: total,
+		cost: Number.isFinite(Number(usage.cost)) ? Number(usage.cost) : null,
+	};
+}
+
+export function accumulateUsage(current, addition) {
+	if (!addition) return current ?? null;
+	const base = current ?? { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: null };
+	const next = {
+		input: (base.input ?? 0) + (addition.input ?? 0),
+		output: (base.output ?? 0) + (addition.output ?? 0),
+		cacheRead: (base.cacheRead ?? 0) + (addition.cacheRead ?? 0),
+		cacheWrite: (base.cacheWrite ?? 0) + (addition.cacheWrite ?? 0),
+		totalTokens: (base.totalTokens ?? 0) + (addition.totalTokens ?? 0),
+		cost: null,
+	};
+	if (base.cost !== null || addition.cost !== null) next.cost = (base.cost ?? 0) + (addition.cost ?? 0);
+	return next;
 }
 
 function result(kind, reason, terminalStatus, failureClass, failureOwner) {
@@ -206,6 +304,10 @@ export function isTerminal(status) {
 	return TERMINAL_STATUSES.includes(status);
 }
 
+// Infra failures are transient conditions outside the worker's control and are
+// therefore retried within the maxInfraRestarts budget. Provider faults are
+// deliberately excluded: the runtime already retried them internally before
+// surfacing the failure, so a delegate-level retry would only repeat the outage.
 export function isInfraFailure(kind) {
 	return (
 		kind === FAILURE_KIND.STARTUP_TIMEOUT ||
@@ -258,6 +360,16 @@ export function createHealth(options = {}) {
 		attemptTurnCount: options.attemptTurnCount ?? 0,
 		restartDelayMs: options.restartDelayMs ?? 5000,
 		overallTimeoutMs: options.overallTimeoutMs ?? 30 * 60 * 1000,
+		maxTotalTokens: options.maxTotalTokens ?? null,
+		totalTokens: options.totalTokens ?? 0,
+		attemptTokens: options.attemptTokens ?? 0,
+		lastTurnTokens: options.lastTurnTokens ?? null,
+		stallToolCallsLimit: options.stallToolCallsLimit ?? 0,
+		stallToolCalls: options.stallToolCalls ?? 0,
+		lastWorktreeChangeAt: options.lastWorktreeChangeAt ?? null,
+		providerRetryCount: options.providerRetryCount ?? 0,
+		providerRetryFailureCount: options.providerRetryFailureCount ?? 0,
+		providerErrorText: options.providerErrorText ?? null,
 	};
 	return updateHealth(health, {});
 }
@@ -290,6 +402,8 @@ export function recordAttemptStart(health, { attempt, childPid, now = Date.now()
 		repeatedToolFailureCount: 0,
 		repeatedToolFailureTool: null,
 		attemptTurnCount: 0,
+		attemptTokens: 0,
+		stallToolCalls: 0,
 		lastReason: "attempt_started",
 		now,
 	});
@@ -312,6 +426,52 @@ export function recordValidEvent(health, { now = Date.now(), toolCall = false, t
 	});
 }
 
+// Accumulate model usage into health. totalTokens is cumulative across
+// attempts; attemptTokens resets per attempt.
+export function recordUsage(health, usage, { now = Date.now() } = {}) {
+	if (!usage) return health;
+	const next = accumulateUsage(
+		{
+			input: health.totalTokenInput ?? 0,
+			output: health.totalTokenOutput ?? 0,
+			cacheRead: health.totalTokenCacheRead ?? 0,
+			cacheWrite: health.totalTokenCacheWrite ?? 0,
+			totalTokens: health.totalTokens ?? 0,
+			cost: health.totalCost ?? null,
+		},
+		usage,
+	);
+	return updateHealth(health, {
+		totalTokens: next.totalTokens,
+		totalTokenInput: next.input,
+		totalTokenOutput: next.output,
+		totalTokenCacheRead: next.cacheRead,
+		totalTokenCacheWrite: next.cacheWrite,
+		totalCost: next.cost,
+		attemptTokens: (health.attemptTokens ?? 0) + (usage.totalTokens ?? 0),
+		lastTurnTokens: usage.totalTokens ?? 0,
+		lastReason: "usage_recorded",
+		now,
+	});
+}
+
+// Post-change stall tracking. Once the worker has changed the worktree, count
+// tool calls that produce no further worktree change. limit < 1 disables it.
+export function stepStallTracking({ stall = 0, limit = 0, toolCall = false, changed = false } = {}) {
+	if (limit < 1) return { stall: 0, stop: false, reason: "disabled" };
+	if (changed) return { stall: 0, stop: false, reason: "reset" };
+	if (!toolCall) return { stall, stop: false, reason: "idle" };
+	const next = stall + 1;
+	return { stall: next, stop: next >= limit, reason: next >= limit ? "limit_reached" : "growing" };
+}
+
+export function tokenBudgetExceeded({ maxTotalTokens = null, totalTokens = 0 } = {}) {
+	if (maxTotalTokens === null || maxTotalTokens === undefined) return false;
+	const limit = Number(maxTotalTokens);
+	if (!Number.isFinite(limit) || limit <= 0) return false;
+	return Number(totalTokens) >= limit;
+}
+
 export function recordRestarting(health, { reason, restartCount, now = Date.now() } = {}) {
 	return updateHealth(health, {
 		status: STATUS.RESTARTING,
@@ -321,6 +481,8 @@ export function recordRestarting(health, { reason, restartCount, now = Date.now(
 		attemptStartedAt: new Date(now).toISOString(),
 		firstEventAt: null,
 		lastEventAt: null,
+		attemptTokens: 0,
+		stallToolCalls: 0,
 		now,
 	});
 }
@@ -350,6 +512,7 @@ export function classifyChildExit({
 	timedOut = false,
 	spawnFailed = false,
 	protocolComplete = true,
+	providerFailure = null,
 } = {}) {
 	if (timedOut) {
 		return result("timed_out", "overall_timeout", STATUS.TIMED_OUT, "timeout", "delegate_skill");
@@ -372,8 +535,24 @@ export function classifyChildExit({
 	if (watchdogCondition === FAILURE_KIND.RUNAWAY_TURNS) {
 		return result("failed", FAILURE_KIND.RUNAWAY_TURNS, STATUS.FAILED, "provider", "provider");
 	}
+	if (watchdogCondition === FAILURE_KIND.TOKEN_BUDGET) {
+		return result("failed", FAILURE_KIND.TOKEN_BUDGET, STATUS.FAILED, "budget", "delegate_skill");
+	}
+	if (watchdogCondition === FAILURE_KIND.STALL_NO_CHANGE) {
+		return result("failed", FAILURE_KIND.STALL_NO_CHANGE, STATUS.FAILED, "no_progress", "prime_agent");
+	}
+	if (watchdogCondition === FAILURE_KIND.PROVIDER_ERROR) {
+		return result("failed", FAILURE_KIND.PROVIDER_ERROR, STATUS.FAILED, "provider", "provider");
+	}
 	if (spawnFailed) {
 		return result("config_error", "spawn_error", STATUS.FAILED, "spawn", "environment");
+	}
+	// The runtime exhausted its own provider retries. Attribute the failure to
+	// the provider even when the process still exits zero.
+	if (providerFailure) {
+		// Kind stays "failed" so the existing non-restartable contract holds; the
+		// reason, failureClass and failureOwner carry the provider attribution.
+		return result("failed", providerFailure.reason ?? FAILURE_KIND.PROVIDER_ERROR, STATUS.FAILED, "provider", "provider");
 	}
 	if (exitCode === 0) {
 		return protocolComplete
