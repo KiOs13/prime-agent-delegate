@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import test from "node:test";
+import test, { after } from "node:test";
 
 const SCRIPT = new URL("../skill-source/scripts/reconcile-runs.mjs", import.meta.url).pathname;
 
@@ -11,8 +11,17 @@ function runReconcile(root, args = []) {
 	return spawnSync(process.execPath, [SCRIPT, "--runs-root", root, ...args], { encoding: "utf8" });
 }
 
+// Registered so the suite removes its fixtures instead of leaking them.
+const TEMP_ROOTS = [];
+
+after(() => {
+	for (const dir of TEMP_ROOTS) rmSync(dir, { recursive: true, force: true });
+});
+
 function makeRoot() {
-	return mkdtempSync(join(tmpdir(), "prime-reconcile-"));
+	const dir = mkdtempSync(join(tmpdir(), "prime-reconcile-"));
+	TEMP_ROOTS.push(dir);
+	return dir;
 }
 
 // The recorder writes health.json with childPid; summary.json appears on completion.

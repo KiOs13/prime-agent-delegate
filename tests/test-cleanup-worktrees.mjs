@@ -1,10 +1,25 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import test from "node:test";
+import test, { after } from "node:test";
+
+// Every fixture root is registered here and removed when the file finishes.
+// Without this the suite leaves thousands of directories behind.
+const TEMP_ROOTS = [];
+
+function tempRoot(parent, prefix = "prime-cleanup-") {
+	mkdirSync(parent, { recursive: true });
+	const dir = mkdtempSync(join(parent, prefix));
+	TEMP_ROOTS.push(dir);
+	return dir;
+}
+
+after(() => {
+	for (const dir of TEMP_ROOTS) rmSync(dir, { recursive: true, force: true });
+});
 
 const SCRIPT = new URL("../skill-source/scripts/cleanup-worktrees.mjs", import.meta.url).pathname;
 
@@ -55,7 +70,7 @@ function runCleanup(root, args = [], options = {}) {
 }
 
 test("dry-run lists candidates without deleting", () => {
-	const root = mkdtempSync(join(tmpdir(), "prime-cleanup-"));
+	const root = tempRoot(tmpdir());
 	const { worktreePath } = createWorktree(root, "proj-a", "task-old");
 	const result = runCleanup(root);
 	assert.equal(result.status, 0, result.stderr);
@@ -66,7 +81,7 @@ test("dry-run lists candidates without deleting", () => {
 });
 
 test("apply removes old clean worktree and prunes registration", () => {
-	const root = mkdtempSync(join(tmpdir(), "prime-cleanup-"));
+	const root = tempRoot(tmpdir());
 	const { repo, worktreePath } = createWorktree(root, "proj-a", "task-old");
 	const result = runCleanup(root, ["--apply"]);
 	assert.equal(result.status, 0, result.stderr);
@@ -77,7 +92,7 @@ test("apply removes old clean worktree and prunes registration", () => {
 });
 
 test("unmarked, young, dirty, and invalid markers are skipped", () => {
-	const root = mkdtempSync(join(tmpdir(), "prime-cleanup-"));
+	const root = tempRoot(tmpdir());
 	const noMarker = createWorktree(root, "proj-a", "no-marker", { markerAgeHours: null });
 	const young = createWorktree(root, "proj-a", "young", { markerAgeHours: 5 });
 	const dirty = createWorktree(root, "proj-a", "dirty", { markerAgeHours: 200, dirty: true });
@@ -97,7 +112,7 @@ test("unmarked, young, dirty, and invalid markers are skipped", () => {
 });
 
 test("min-age-hours overrides the default and project filters scope", () => {
-	const root = mkdtempSync(join(tmpdir(), "prime-cleanup-"));
+	const root = tempRoot(tmpdir());
 	const fresh = createWorktree(root, "proj-a", "recent", { markerAgeHours: 2 });
 	const other = createWorktree(root, "proj-b", "old-enough", { markerAgeHours: 2 });
 	const filtered = runCleanup(root, ["--min-age-hours", "1", "--project", "proj-a"]);
@@ -113,7 +128,7 @@ test("min-age-hours overrides the default and project filters scope", () => {
 });
 
 test("delete-branches removes merged branch and warns on refusal", () => {
-	const root = mkdtempSync(join(tmpdir(), "prime-cleanup-"));
+	const root = tempRoot(tmpdir());
 	const { repo } = createWorktree(root, "proj-a", "branched");
 	const result = runCleanup(root, ["--apply", "--delete-branches"]);
 	assert.equal(result.status, 0, result.stderr);
@@ -132,7 +147,7 @@ function windowsMount() {
 }
 
 test("missing worktrees root exits 2 and names the resolved root", () => {
-	const root = mkdtempSync(join(tmpdir(), "prime-cleanup-"));
+	const root = tempRoot(tmpdir());
 	const resolved = join(root, "missing");
 	const result = runCleanup(root, [], { root: resolved });
 	assert.equal(result.status, 2);
@@ -147,7 +162,7 @@ test("windows-style gitdir resolves through the WSL mount", (t) => {
 		t.skip("no Windows drive mount available");
 		return;
 	}
-	const root = mkdtempSync(join(found.mount, "prime-cleanup-"));
+	const root = tempRoot(join(found.mount, "tmp"));
 	const { repo, worktreePath } = createWorktree(root, "proj-a", "win-gitdir");
 	// Rewrite `.git` with the Windows form of the same location: C:/... -> /mnt/c/...
 	const windowsRepo = `C:${repo.slice(found.mount.length)}`.replace(/^c:/, "C:");
@@ -161,7 +176,7 @@ test("windows-style gitdir resolves through the WSL mount", (t) => {
 
 test("unresolvable windows gitdir is reported separately from not_a_worktree", () => {
 	// Drive Z: is chosen because no /mnt/z mount exists in this environment.
-	const root = mkdtempSync(join(tmpdir(), "prime-cleanup-"));
+	const root = tempRoot(tmpdir());
 	const { worktreePath } = createWorktree(root, "proj-a", "no-mount");
 	writeFileSync(join(worktreePath, ".git"), "gitdir: Z:/SomeDrive/proj/.git/worktrees/no-mount\n");
 	const result = runCleanup(root, ["--project", "proj-a"]);
@@ -173,7 +188,7 @@ test("unresolvable windows gitdir is reported separately from not_a_worktree", (
 });
 
 test("apply on Linux refuses without --force and applies with the emulation override", () => {
-	const root = mkdtempSync(join(tmpdir(), "prime-cleanup-"));
+	const root = tempRoot(tmpdir());
 	const { worktreePath } = createWorktree(root, "proj-a", "guard");
 	const refused = runCleanup(root, ["--apply"], { emulateWindowsGit: false });
 	assert.equal(refused.status, 2);
@@ -200,7 +215,7 @@ test("worktree admin dir survives unless --prune is passed", (t) => {
 	// The prune hazard applies to Windows-recorded entries: the directory is
 	// deleted, but the `.git/worktrees/<slug>` registration is only dropped on an
 	// explicit `--prune`.
-	const root = mkdtempSync(join(found.mount, "prime-cleanup-"));
+	const root = tempRoot(join(found.mount, "tmp"));
 	const { repo, worktreePath } = createWorktree(root, "proj-a", "keep-admin");
 	const windowsRepo = `C:${repo.slice(found.mount.length)}`.replace(/^c:/, "C:");
 	writeFileSync(join(worktreePath, ".git"), `gitdir: ${windowsRepo}/.git/worktrees/keep-admin\n`);
@@ -231,7 +246,7 @@ test("worktree admin dir survives unless --prune is passed", (t) => {
 });
 
 test("summary line reports the unmarked count", () => {
-	const root = mkdtempSync(join(tmpdir(), "prime-cleanup-"));
+	const root = tempRoot(tmpdir());
 	createWorktree(root, "proj-a", "no-marker-1", { markerAgeHours: null });
 	createWorktree(root, "proj-a", "no-marker-2", { markerAgeHours: null });
 	createWorktree(root, "proj-a", "old", { markerAgeHours: 200 });
