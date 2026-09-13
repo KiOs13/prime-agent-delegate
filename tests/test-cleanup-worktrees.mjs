@@ -45,11 +45,13 @@ function createWorktree(root, project, slug, { markerAgeHours = 200, dirty = fal
 	return { repo, worktreePath };
 }
 
-function runCleanup(root, args = []) {
-	return spawnSync(process.execPath, [SCRIPT, ...args], {
-		encoding: "utf8",
-		env: { ...process.env, PRIME_DELEGATE_WORKTREES_ROOT: join(root, "worktrees") },
-	});
+function runCleanup(root, args = [], options = {}) {
+	const env = { ...process.env, PRIME_DELEGATE_WORKTREES_ROOT: options.root ?? join(root, "worktrees") };
+	// The suite runs on Linux/WSL, but the fixtures are POSIX-recorded worktrees
+	// that a Linux git can delete. Emulate a Windows git so --apply is allowed;
+	// the platform guard itself is covered by its own test.
+	if (options.emulateWindowsGit !== false) env.PRIME_DELEGATE_ASSUME_WINDOWS_GIT = "1";
+	return spawnSync(process.execPath, [SCRIPT, ...args], { encoding: "utf8", env });
 }
 
 test("dry-run lists candidates without deleting", () => {
@@ -118,4 +120,122 @@ test("delete-branches removes merged branch and warns on refusal", () => {
 	assert.match(result.stdout, /REMOVED proj-a\/branched/);
 	const branches = git(["branch", "--list", "codex/prime-agent-branched"], repo).stdout.trim();
 	assert.equal(branches, "");
+});
+
+
+function windowsMount() {
+	// Pick a real, existing Windows drive mount so the translation path is live.
+	for (const letter of ["c", "d", "f", "g", "h"]) {
+		if (existsSync(`/mnt/${letter}`)) return { letter, mount: `/mnt/${letter}` };
+	}
+	return null;
+}
+
+test("missing worktrees root exits 2 and names the resolved root", () => {
+	const root = mkdtempSync(join(tmpdir(), "prime-cleanup-"));
+	const resolved = join(root, "missing");
+	const result = runCleanup(root, [], { root: resolved });
+	assert.equal(result.status, 2);
+	assert.match(result.stderr, /Worktrees root does not exist/);
+	assert.match(result.stderr, /missing/);
+	assert.equal(result.stdout, "");
+});
+
+test("windows-style gitdir resolves through the WSL mount", (t) => {
+	const found = windowsMount();
+	if (!found) {
+		t.skip("no Windows drive mount available");
+		return;
+	}
+	const root = mkdtempSync(join(found.mount, "prime-cleanup-"));
+	const { repo, worktreePath } = createWorktree(root, "proj-a", "win-gitdir");
+	// Rewrite `.git` with the Windows form of the same location: C:/... -> /mnt/c/...
+	const windowsRepo = `C:${repo.slice(found.mount.length)}`.replace(/^c:/, "C:");
+	writeFileSync(join(worktreePath, ".git"), `gitdir: ${windowsRepo}/.git/worktrees/win-gitdir\n`);
+	const result = runCleanup(root, ["--project", "proj-a"]);
+	assert.equal(result.status, 0, result.stderr);
+	assert.match(result.stdout, /CANDIDATE/);
+	assert.doesNotMatch(result.stdout, /gitdir_unresolvable/);
+	assert.doesNotMatch(result.stdout, /not_a_worktree/);
+});
+
+test("unresolvable windows gitdir is reported separately from not_a_worktree", () => {
+	// Drive Z: is chosen because no /mnt/z mount exists in this environment.
+	const root = mkdtempSync(join(tmpdir(), "prime-cleanup-"));
+	const { worktreePath } = createWorktree(root, "proj-a", "no-mount");
+	writeFileSync(join(worktreePath, ".git"), "gitdir: Z:/SomeDrive/proj/.git/worktrees/no-mount\n");
+	const result = runCleanup(root, ["--project", "proj-a"]);
+	assert.equal(result.status, 0, result.stderr);
+	assert.match(result.stdout, /gitdir_unresolvable/);
+	assert.doesNotMatch(result.stdout, /not_a_worktree/);
+	assert.doesNotMatch(result.stdout, /CANDIDATE/);
+	assert.equal(existsSync(worktreePath), true);
+});
+
+test("apply on Linux refuses without --force and applies with the emulation override", () => {
+	const root = mkdtempSync(join(tmpdir(), "prime-cleanup-"));
+	const { worktreePath } = createWorktree(root, "proj-a", "guard");
+	const refused = runCleanup(root, ["--apply"], { emulateWindowsGit: false });
+	assert.equal(refused.status, 2);
+	assert.match(refused.stderr, /git is not a Windows git/);
+	assert.match(refused.stderr, /--force/);
+	assert.equal(existsSync(worktreePath), true);
+
+	const dryRun = runCleanup(root, [], { emulateWindowsGit: false });
+	assert.equal(dryRun.status, 0, dryRun.stderr);
+	assert.match(dryRun.stdout, /CANDIDATE/);
+
+	const applied = runCleanup(root, ["--apply"]);
+	assert.equal(applied.status, 0, applied.stderr);
+	assert.match(applied.stdout, /REMOVED proj-a\/guard/);
+	assert.equal(existsSync(worktreePath), false);
+});
+
+test("worktree admin dir survives unless --prune is passed", (t) => {
+	const found = windowsMount();
+	if (!found) {
+		t.skip("no Windows drive mount available");
+		return;
+	}
+	// The prune hazard applies to Windows-recorded entries: the directory is
+	// deleted, but the `.git/worktrees/<slug>` registration is only dropped on an
+	// explicit `--prune`.
+	const root = mkdtempSync(join(found.mount, "prime-cleanup-"));
+	const { repo, worktreePath } = createWorktree(root, "proj-a", "keep-admin");
+	const windowsRepo = `C:${repo.slice(found.mount.length)}`.replace(/^c:/, "C:");
+	writeFileSync(join(worktreePath, ".git"), `gitdir: ${windowsRepo}/.git/worktrees/keep-admin\n`);
+	const admin = join(repo, ".git", "worktrees", "keep-admin");
+	assert.equal(existsSync(admin), true);
+
+	const dryRun = runCleanup(root, ["--project", "proj-a"]);
+	assert.equal(dryRun.status, 0, dryRun.stderr);
+	assert.match(dryRun.stdout, /prune is skipped unless --prune/);
+
+	const removed = runCleanup(root, ["--apply", "--project", "proj-a"]);
+	assert.equal(removed.status, 0, removed.stderr);
+	assert.match(removed.stdout, /REMOVED proj-a\/keep-admin/);
+	assert.match(removed.stdout, /registration kept/);
+	assert.equal(existsSync(worktreePath), false);
+	assert.equal(existsSync(admin), true, "admin dir must survive without --prune");
+
+	// With a second fixture, an explicit --prune does drop the registration.
+	const pruned = createWorktree(root, "proj-a", "drop-admin");
+	const prunedWindowsRepo = `C:${pruned.repo.slice(found.mount.length)}`.replace(/^c:/, "C:");
+	writeFileSync(join(pruned.worktreePath, ".git"), `gitdir: ${prunedWindowsRepo}/.git/worktrees/drop-admin\n`);
+	const prunedAdmin = join(pruned.repo, ".git", "worktrees", "drop-admin");
+	const applied = runCleanup(root, ["--apply", "--prune", "--project", "proj-a"]);
+	assert.equal(applied.status, 0, applied.stderr);
+	assert.match(applied.stdout, /REMOVED proj-a\/drop-admin/);
+	assert.doesNotMatch(applied.stdout, /registration kept/);
+	assert.equal(existsSync(prunedAdmin), false, "--prune must drop the registration");
+});
+
+test("summary line reports the unmarked count", () => {
+	const root = mkdtempSync(join(tmpdir(), "prime-cleanup-"));
+	createWorktree(root, "proj-a", "no-marker-1", { markerAgeHours: null });
+	createWorktree(root, "proj-a", "no-marker-2", { markerAgeHours: null });
+	createWorktree(root, "proj-a", "old", { markerAgeHours: 200 });
+	const result = runCleanup(root);
+	assert.equal(result.status, 0, result.stderr);
+	assert.match(result.stdout, /1 candidates, 2 skipped \(2 unmarked\)/);
 });
