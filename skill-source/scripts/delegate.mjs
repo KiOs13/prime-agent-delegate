@@ -1311,7 +1311,7 @@ function currentGitRealChangedPaths() {
 }
 
 // Parse NUL-separated `git diff --numstat -z` output into changed paths.
-// Records are "added	deleted	path" or "added	deleted	 old new" for renames.
+// Records are "added	deleted	path" or "added	deleted	\0old\0new" for renames.
 function parseNumstatPaths(text) {
 	const tokens = String(text ?? "").split("\0");
 	const paths = [];
@@ -1320,15 +1320,19 @@ function parseNumstatPaths(text) {
 		if (token === "") continue;
 		if (token.includes("\t")) {
 			const path = token.slice(token.lastIndexOf("\t") + 1);
-			if (path !== "") paths.push(path);
-			continue;
-		}
-		// Rename: the token that held tab-separated counts was empty, so the next
-		// two tokens are the old and the new path.
-		const next = tokens[index + 2];
-		if (next) {
-			paths.push(next);
-			index += 2;
+			if (path !== "") {
+				paths.push(path);
+				continue;
+			}
+			// Rename: the counts token ends with an empty path field, then the
+			// old and the new path follow as separate NUL tokens.
+			const oldPath = tokens[index + 1];
+			const newPath = tokens[index + 2];
+			if (oldPath) paths.push(oldPath);
+			if (newPath) {
+				paths.push(newPath);
+				index += 2;
+			}
 		}
 	}
 	return paths;

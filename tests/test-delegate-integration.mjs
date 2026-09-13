@@ -283,6 +283,42 @@ test("LF linked worktrees preserve clean, dirty, and read-only gates", () => {
 	}
 });
 
+test("a staged rename is a real change for the --require-change preflight", () => {
+	const repo = createRepo();
+	const cwd = join(tempDir("prime-delegate-linked-"), "worktree");
+	const created = spawnSync("git", [
+		"-c", "core.autocrlf=false", "-c", "core.eol=lf",
+		"worktree", "add", "--detach", cwd, "HEAD",
+	], {
+		cwd: repo, encoding: "utf8",
+		env: {
+			...process.env, GIT_DIR: undefined, GIT_WORK_TREE: undefined,
+			GIT_CONFIG_COUNT: "1", GIT_CONFIG_KEY_0: "core.autocrlf", GIT_CONFIG_VALUE_0: "true",
+		},
+	});
+	assert.equal(created.status, 0, created.stderr);
+	writeFileSync(join(cwd, "tracked-base.txt"), "base\n");
+	assert.equal(spawnSync("git", ["add", "tracked-base.txt"], { cwd, encoding: "utf8" }).status, 0);
+	assert.equal(spawnSync("git", ["commit", "-q", "-m", "fixture2"], { cwd, encoding: "utf8" }).status, 0);
+	const renamed = spawnSync("git", ["mv", "tracked-base.txt", "renamed-base.txt"], { cwd, encoding: "utf8" });
+	assert.equal(renamed.status, 0, renamed.stderr);
+	const outDir = join(cwd, ".prime-delegate", "run");
+	const result = runDelegate({
+		cwd, outDir, prompt: "create one allowed file",
+		args: [
+			"--autonomous", "--require-change", "--allow-change", "fake-prime-output.txt",
+			"--autonomous-gate", "test -f fake-prime-output.txt", "--delegation-mode", "implement",
+		],
+		env: {
+			PRIME_AGENT_DELEGATE_FAKE_FORCE_CHANGE: "1",
+			GIT_CONFIG_COUNT: "1", GIT_CONFIG_KEY_0: "core.autocrlf", GIT_CONFIG_VALUE_0: "false",
+		},
+	});
+	assert.equal(result.status, 2, result.stderr);
+	assert.match(result.stderr, /--require-change requires a clean delegated worktree/);
+	assert.equal(existsSync(join(cwd, "fake-prime-output.txt")), false);
+});
+
 test("default RPC uses task-parts for large prompts and seals artifacts", () => {
 	const cwd = createRepo();
 	const outDir = join(cwd, ".prime-delegate", "runs", "normal");
