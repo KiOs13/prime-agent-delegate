@@ -1,0 +1,1537 @@
+diff --git a/skill-source/SKILL.md b/skill-source/SKILL.md
+index 6034730..212e3f5 100644
+--- a/skill-source/SKILL.md
++++ b/skill-source/SKILL.md
+@@ -49,7 +49,11 @@ git -c core.autocrlf=false -c core.eol=lf worktree add -b codex/prime-agent-<slu
+    precedence. This avoids CRLF-only differences when WSL and Windows have
+    different `core.autocrlf` settings. Do not normalize existing files or
+    ignore real diffs to pass the clean-tree check. Never let Prime and Codex
+-   edit the same worktree concurrently.
++   edit the same worktree concurrently. This repository ships a
++   `.gitattributes` with `* text=auto eol=lf` so a Windows checkout stays
++   LF; the launcher also compares worktree states as parsed path sets and
++   ignores CR-at-EOL-only differences, so an accidental CRLF checkout no
++   longer fails `--require-change`.
+ 6. Keep the task file outside the delegated worktree, under
+    `C:\Project-Prime\runs\<project>\` next to that project's run folders
+    (for example `C:\Project-Prime\runs\Prime-agent-delegate\smoke-task.md`),
+@@ -74,7 +78,11 @@ overrides this location.
+ 
+ 8. Run the emitted command with `wsl bash -lc`.
+ 9. Read `summary.json` and `audit-summary.json` first. Query `events.jsonl` only
+-   with targeted filters when compact evidence is insufficient.
++   with targeted filters when compact evidence is insufficient. Check
++   `summary.protocolComplete` together with `summary.protocol.incompleteReasons`,
++   and treat `summary.providerFailure` as provider cause, not worker cause. When
++   `summary.partialWorktreePreserved` is true, review the preserved
++   `candidate.patch` before discarding the run.
+ 10. Prime may run focused checks for its bounded change, but must leave the full
+    integration and regression suites to Codex after the worker session exits.
+ 11. Inspect the complete diff and rerun every acceptance check independently.
+@@ -238,7 +246,8 @@ Identify and remove stale delegated worktrees:
+ 
+ ```powershell
+ node <skill-dir>\scripts\cleanup-worktrees.mjs `
+-  [--project <name>] [--min-age-hours <N>] [--apply] [--delete-branches]
++  [--project <name>] [--min-age-hours <N>] [--apply] [--prune]
++  [--delete-branches] [--report-unmarked]
+ ```
+ 
+ A worktree is a cleanup candidate only when all of these hold:
+@@ -256,6 +265,24 @@ deletion requires the explicit `--delete-branches` flag and uses only
+ `git branch -d` (merged-only); unmerged branches stay with a warning.
+ Always review the dry-run output before `--apply`.
+ 
++Run this script with **Windows Git** (the same Git that registered the
++worktrees). Under WSL/Linux Git:
++
++- the recorded `gitdir` for each worktree is a Windows path
++  (`C:/Project/.../.git/worktrees/<slug>`), which Linux Git cannot follow;
++- `git worktree prune` then proposes removing every live worktree's admin
++  directory.
++
++Therefore `--apply` refuses to run on a non-Windows Git unless `--force` is
++passed, and `git worktree prune` only runs with the explicit `--prune` flag.
++A missing worktrees root now exits 2 instead of reporting a silent empty run,
++and an unresolvable `gitdir` is reported as `gitdir_unresolvable` instead of
++being skipped. Use `--report-unmarked` to list worktrees with no completion
++marker (these are never deleted). A run that is `running` with a dead process
++and no `summary.json` is reported as stale; use
++`node <skill-dir>\scripts\reconcile-runs.mjs --runs-root <dir>` (dry-run by
++default, `--apply` marks such runs `abandoned` in `health.json` only).
++
+ ## Watchdog
+ 
+ Defaults:
+@@ -271,6 +298,8 @@ Defaults:
+ | `--no-change-max-tool-calls` | 80 |
+ | `--repeated-tool-failure-limit` | 8 |
+ | `--runaway-turns-limit` | 2 (0 = disabled) |
++| `--stall-tool-calls` | 0 (disabled) |
++| `--max-total-tokens` | disabled |
+ | `--task-part-bytes` | 600 |
+ | `--inline-task-bytes` | 1024 |
+ | `--autonomous-max-continuations` | 3 |
+@@ -291,6 +320,34 @@ SIGINT/SIGTERM received by the launcher finalize the run immediately as
+ `status: "failed"`, `terminalReason: "interrupted"`, kill the worker process
+ tree, and write the full artifact set (summary, audit, run manifest,
+ terminal health) — no stale `running` health.json is left behind.
++An interrupted or killed run also keeps its unfinished edits: the launcher
++captures `summary.worktreeDiff` plus `summary.worktreeChangedPaths`, writes
++`candidate.patch`, and sets `summary.partialWorktreePreserved`. The worktree
++itself is never reverted. Apply the patch with
++`git apply --binary candidate.patch` from the delegated cwd; untracked files are
++listed in the patch header, not included. `summary.protocol` is recomputed at
++finalize time, so interrupted runs no longer report an all-zero protocol.
++`--stall-tool-calls <N>` stops a run that has already changed the worktree but
++then spends N consecutive tool calls without a further change
++(`stall_no_change`, `no_progress`, owned by `prime_agent`, no restart). `0`
++disables it. `--max-total-tokens <N>` stops the run when the summed
++`turn_end.message.usage.totalTokens` reaches N (`token_budget_exhausted`,
++`budget`, owned by `delegate_skill`). Token totals are always recorded in
++`summary.totalTokens`, `summary.tokenUsage` and `summary.lastTurnTokens`
++even when the limit is unset.
++Provider auto-retries are parsed from `auto_retry_start`/`auto_retry_end`. When
++the last retry fails and the run cannot continue, the outcome is attributed to
++the provider (`terminalReason: "provider_error"`, `failureClass: "provider"`,
++`failureOwner: "provider"`, `summary.providerFailure`) instead of being blamed
++on the worker. This outcome is not restarted: Prime already exhausted its own
++retry budget. A balanced event stream may contain several agent cycles
++(auto-retries, compaction, autonomous continuations); completeness requires
++balanced agent cycles and counter-`0` open turns/tools, not exactly one cycle.
++`summary.protocol.incompleteReasons` lists why an incomplete stream was refused.
++Worktree comparison is line-ending tolerant: the launcher compares parsed
++porcelain **path sets** and ignores CR-at-EOL-only differences, so a CRLF
++working tree over LF blobs (a Windows checkout) is not reported as a change and
++does not block `--require-change`.
+ `--require-change` is also checked by the launcher at process completion; exit
+ 0 without a worktree change fails as `required_change_missing`.
+ `--autonomous-max-turns <N>` is an optional explicit guard. When set, the
+diff --git a/skill-source/scripts/delegate-watchdog.mjs b/skill-source/scripts/delegate-watchdog.mjs
+index 0761ee4..2948457 100644
+--- a/skill-source/scripts/delegate-watchdog.mjs
++++ b/skill-source/scripts/delegate-watchdog.mjs
+@@ -36,6 +36,9 @@ export const FAILURE_KIND = Object.freeze({
+ 	REPEATED_TOOL_FAILURE: "repeated_tool_failure",
+ 	MAX_TURNS_EXHAUSTED: "max_turns_exhausted",
+ 	RUNAWAY_TURNS: "runaway_turns",
++	TOKEN_BUDGET: "token_budget_exhausted",
++	STALL_NO_CHANGE: "stall_no_change",
++	PROVIDER_ERROR: "provider_error",
+ });
+ 
+ const ID_PATTERN = /^[A-Za-z0-9._-]{1,128}$/;
+@@ -111,6 +114,13 @@ export function parsePorcelainV1Z(value) {
+ 	return [...new Set(paths)];
+ }
+ 
++// Provider retry events carry the failure text inside errorMessage/finalError.
++// Keep a short, stable preview so summaries can attribute provider faults.
++function protocolErrorText(value) {
++	if (typeof value !== "string" || value.trim() === "") return null;
++	return value.replace(/\s+/g, " ").trim().slice(0, 500);
++}
++
+ export function createProtocolState() {
+ 	return {
+ 		sessionCount: 0,
+@@ -124,15 +134,41 @@ export function createProtocolState() {
+ 		duplicateToolStarts: 0,
+ 		unmatchedToolEnds: 0,
+ 		malformedLines: 0,
++		lastEventType: null,
++		autoRetryStarts: 0,
++		autoRetryEnds: 0,
++		autoRetryFailures: 0,
++		autoRetryMaxAttempts: 0,
++		lastAutoRetryEndSuccess: null,
++		providerErrorText: null,
++		compactionCount: 0,
+ 	};
+ }
+ 
+ export function recordProtocolEvent(state, event) {
++	state.lastEventType = event?.type ?? state.lastEventType;
+ 	switch (event?.type) {
+ 		case "session":
+ 			state.sessionCount++;
+ 			state.sessionVersion ??= event.version ?? null;
+ 			break;
++		case "auto_retry_start":
++			state.autoRetryStarts++;
++			state.autoRetryMaxAttempts = Math.max(state.autoRetryMaxAttempts, Number(event.maxAttempts) || 0);
++			state.providerErrorText ??= protocolErrorText(event.errorMessage);
++			break;
++		case "auto_retry_end":
++			state.autoRetryEnds++;
++			state.lastAutoRetryEndSuccess = event.success !== false;
++			if (event.success === false) {
++				state.autoRetryFailures++;
++				state.providerErrorText ??= protocolErrorText(event.finalError);
++			}
++			break;
++		case "compaction_start":
++		case "compaction_end":
++			state.compactionCount++;
++			break;
+ 		case "agent_start":
+ 			state.agentStartCount++;
+ 			break;
+@@ -163,19 +199,23 @@ export function recordProtocolParseError(state) {
+ 	return state;
+ }
+ 
++// A session may legitimately run several agent cycles: provider auto-retry,
++// context compaction and autonomous continuations all close an agent cycle and
++// open a new one. Balance is what matters, not "exactly one".
+ export function evaluateProtocol(state) {
+-	const complete =
+-		state.sessionCount === 1 &&
+-		state.agentStartCount === 1 &&
+-		state.agentEndCount === 1 &&
+-		state.openTurns === 0 &&
+-		state.turnStartCount === state.turnEndCount &&
+-		state.openToolCalls.size === 0 &&
+-		state.duplicateToolStarts === 0 &&
+-		state.unmatchedToolEnds === 0 &&
+-		state.malformedLines === 0;
++	const incompleteReasons = [];
++	if (state.sessionCount < 1) incompleteReasons.push("no_session");
++	if (state.agentStartCount < 1) incompleteReasons.push("no_agent_start");
++	if (state.agentEndCount !== state.agentStartCount) incompleteReasons.push("unbalanced_agent_cycles");
++	if (state.openTurns !== 0 || state.turnStartCount !== state.turnEndCount) incompleteReasons.push("unbalanced_turns");
++	if (state.openToolCalls.size > 0) incompleteReasons.push("open_tool_calls");
++	if (state.duplicateToolStarts > 0) incompleteReasons.push("duplicate_tool_starts");
++	if (state.unmatchedToolEnds > 0) incompleteReasons.push("unmatched_tool_ends");
++	if (state.malformedLines > 0) incompleteReasons.push("malformed_lines");
+ 	return {
+-		complete,
++		complete: incompleteReasons.length === 0,
++		incompleteReasons,
++		agentCycles: state.agentEndCount,
+ 		sessionCount: state.sessionCount,
+ 		sessionVersion: state.sessionVersion,
+ 		agentStartCount: state.agentStartCount,
+@@ -187,9 +227,67 @@ export function evaluateProtocol(state) {
+ 		duplicateToolStarts: state.duplicateToolStarts,
+ 		unmatchedToolEnds: state.unmatchedToolEnds,
+ 		malformedLines: state.malformedLines,
++		lastEventType: state.lastEventType ?? null,
++		autoRetryStartCount: state.autoRetryStarts ?? 0,
++		autoRetryEndCount: state.autoRetryEnds ?? 0,
++		autoRetryFailureCount: state.autoRetryFailures ?? 0,
++		autoRetryMaxAttempts: state.autoRetryMaxAttempts ?? 0,
++		compactionCount: state.compactionCount ?? 0,
++		lastAutoRetryEndSuccess: state.lastAutoRetryEndSuccess ?? null,
++		providerErrorText: state.providerErrorText ?? null,
++	};
++}
++
++// Terminal provider-retry evidence: the runtime gave up after exhausting its own
++// retry budget, so the failure belongs to the provider, not to the worker.
++// Requires the LAST retry to have failed: a run that retried and then recovered
++// must stay attributed to the worker's own outcome.
++export function providerFailureEvidence(protocol) {
++	if (!protocol || typeof protocol !== "object") return null;
++	if (Number(protocol.autoRetryFailureCount ?? 0) < 1) return null;
++	if (protocol.lastAutoRetryEndSuccess !== false) return null;
++	return {
++		reason: "provider_error",
++		detail: protocol.providerErrorText ?? "provider retries exhausted",
++		retryAttempts: Number(protocol.autoRetryStartCount ?? 0),
++		maxAttempts: Number(protocol.autoRetryMaxAttempts ?? 0),
++		compactionCount: Number(protocol.compactionCount ?? 0),
++	};
++}
++
++// Sum model usage from a Prime turn_end/message payload. Returns null when the
++// payload carries no usable usage block.
++export function extractUsageTokens(value) {
++	const usage = value?.usage ?? value?.message?.usage ?? null;
++	if (!usage || typeof usage !== "object") return null;
++	const num = (key) => (Number.isFinite(Number(usage[key])) ? Number(usage[key]) : 0);
++	const total = num("totalTokens") || (num("input") + num("output") + num("cacheRead") + num("cacheWrite"));
++	if (total <= 0 && !Number.isFinite(Number(usage.totalTokens))) return null;
++	return {
++		input: num("input"),
++		output: num("output"),
++		cacheRead: num("cacheRead"),
++		cacheWrite: num("cacheWrite"),
++		totalTokens: total,
++		cost: Number.isFinite(Number(usage.cost)) ? Number(usage.cost) : null,
+ 	};
+ }
+ 
++export function accumulateUsage(current, addition) {
++	if (!addition) return current ?? null;
++	const base = current ?? { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: null };
++	const next = {
++		input: (base.input ?? 0) + (addition.input ?? 0),
++		output: (base.output ?? 0) + (addition.output ?? 0),
++		cacheRead: (base.cacheRead ?? 0) + (addition.cacheRead ?? 0),
++		cacheWrite: (base.cacheWrite ?? 0) + (addition.cacheWrite ?? 0),
++		totalTokens: (base.totalTokens ?? 0) + (addition.totalTokens ?? 0),
++		cost: null,
++	};
++	if (base.cost !== null || addition.cost !== null) next.cost = (base.cost ?? 0) + (addition.cost ?? 0);
++	return next;
++}
++
+ function result(kind, reason, terminalStatus, failureClass, failureOwner) {
+ 	return { kind, reason, terminalStatus, failureClass, failureOwner };
+ }
+@@ -206,6 +304,10 @@ export function isTerminal(status) {
+ 	return TERMINAL_STATUSES.includes(status);
+ }
+ 
++// Infra failures are transient conditions outside the worker's control and are
++// therefore retried within the maxInfraRestarts budget. Provider faults are
++// deliberately excluded: the runtime already retried them internally before
++// surfacing the failure, so a delegate-level retry would only repeat the outage.
+ export function isInfraFailure(kind) {
+ 	return (
+ 		kind === FAILURE_KIND.STARTUP_TIMEOUT ||
+@@ -258,6 +360,16 @@ export function createHealth(options = {}) {
+ 		attemptTurnCount: options.attemptTurnCount ?? 0,
+ 		restartDelayMs: options.restartDelayMs ?? 5000,
+ 		overallTimeoutMs: options.overallTimeoutMs ?? 30 * 60 * 1000,
++		maxTotalTokens: options.maxTotalTokens ?? null,
++		totalTokens: options.totalTokens ?? 0,
++		attemptTokens: options.attemptTokens ?? 0,
++		lastTurnTokens: options.lastTurnTokens ?? null,
++		stallToolCallsLimit: options.stallToolCallsLimit ?? 0,
++		stallToolCalls: options.stallToolCalls ?? 0,
++		lastWorktreeChangeAt: options.lastWorktreeChangeAt ?? null,
++		providerRetryCount: options.providerRetryCount ?? 0,
++		providerRetryFailureCount: options.providerRetryFailureCount ?? 0,
++		providerErrorText: options.providerErrorText ?? null,
+ 	};
+ 	return updateHealth(health, {});
+ }
+@@ -290,6 +402,8 @@ export function recordAttemptStart(health, { attempt, childPid, now = Date.now()
+ 		repeatedToolFailureCount: 0,
+ 		repeatedToolFailureTool: null,
+ 		attemptTurnCount: 0,
++		attemptTokens: 0,
++		stallToolCalls: 0,
+ 		lastReason: "attempt_started",
+ 		now,
+ 	});
+@@ -312,6 +426,52 @@ export function recordValidEvent(health, { now = Date.now(), toolCall = false, t
+ 	});
+ }
+ 
++// Accumulate model usage into health. totalTokens is cumulative across
++// attempts; attemptTokens resets per attempt.
++export function recordUsage(health, usage, { now = Date.now() } = {}) {
++	if (!usage) return health;
++	const next = accumulateUsage(
++		{
++			input: health.totalTokenInput ?? 0,
++			output: health.totalTokenOutput ?? 0,
++			cacheRead: health.totalTokenCacheRead ?? 0,
++			cacheWrite: health.totalTokenCacheWrite ?? 0,
++			totalTokens: health.totalTokens ?? 0,
++			cost: health.totalCost ?? null,
++		},
++		usage,
++	);
++	return updateHealth(health, {
++		totalTokens: next.totalTokens,
++		totalTokenInput: next.input,
++		totalTokenOutput: next.output,
++		totalTokenCacheRead: next.cacheRead,
++		totalTokenCacheWrite: next.cacheWrite,
++		totalCost: next.cost,
++		attemptTokens: (health.attemptTokens ?? 0) + (usage.totalTokens ?? 0),
++		lastTurnTokens: usage.totalTokens ?? 0,
++		lastReason: "usage_recorded",
++		now,
++	});
++}
++
++// Post-change stall tracking. Once the worker has changed the worktree, count
++// tool calls that produce no further worktree change. limit < 1 disables it.
++export function stepStallTracking({ stall = 0, limit = 0, toolCall = false, changed = false } = {}) {
++	if (limit < 1) return { stall: 0, stop: false, reason: "disabled" };
++	if (changed) return { stall: 0, stop: false, reason: "reset" };
++	if (!toolCall) return { stall, stop: false, reason: "idle" };
++	const next = stall + 1;
++	return { stall: next, stop: next >= limit, reason: next >= limit ? "limit_reached" : "growing" };
++}
++
++export function tokenBudgetExceeded({ maxTotalTokens = null, totalTokens = 0 } = {}) {
++	if (maxTotalTokens === null || maxTotalTokens === undefined) return false;
++	const limit = Number(maxTotalTokens);
++	if (!Number.isFinite(limit) || limit <= 0) return false;
++	return Number(totalTokens) >= limit;
++}
++
+ export function recordRestarting(health, { reason, restartCount, now = Date.now() } = {}) {
+ 	return updateHealth(health, {
+ 		status: STATUS.RESTARTING,
+@@ -321,6 +481,8 @@ export function recordRestarting(health, { reason, restartCount, now = Date.now(
+ 		attemptStartedAt: new Date(now).toISOString(),
+ 		firstEventAt: null,
+ 		lastEventAt: null,
++		attemptTokens: 0,
++		stallToolCalls: 0,
+ 		now,
+ 	});
+ }
+@@ -350,6 +512,7 @@ export function classifyChildExit({
+ 	timedOut = false,
+ 	spawnFailed = false,
+ 	protocolComplete = true,
++	providerFailure = null,
+ } = {}) {
+ 	if (timedOut) {
+ 		return result("timed_out", "overall_timeout", STATUS.TIMED_OUT, "timeout", "delegate_skill");
+@@ -372,9 +535,25 @@ export function classifyChildExit({
+ 	if (watchdogCondition === FAILURE_KIND.RUNAWAY_TURNS) {
+ 		return result("failed", FAILURE_KIND.RUNAWAY_TURNS, STATUS.FAILED, "provider", "provider");
+ 	}
++	if (watchdogCondition === FAILURE_KIND.TOKEN_BUDGET) {
++		return result("failed", FAILURE_KIND.TOKEN_BUDGET, STATUS.FAILED, "budget", "delegate_skill");
++	}
++	if (watchdogCondition === FAILURE_KIND.STALL_NO_CHANGE) {
++		return result("failed", FAILURE_KIND.STALL_NO_CHANGE, STATUS.FAILED, "no_progress", "prime_agent");
++	}
++	if (watchdogCondition === FAILURE_KIND.PROVIDER_ERROR) {
++		return result("failed", FAILURE_KIND.PROVIDER_ERROR, STATUS.FAILED, "provider", "provider");
++	}
+ 	if (spawnFailed) {
+ 		return result("config_error", "spawn_error", STATUS.FAILED, "spawn", "environment");
+ 	}
++	// The runtime exhausted its own provider retries. Attribute the failure to
++	// the provider even when the process still exits zero.
++	if (providerFailure) {
++		// Kind stays "failed" so the existing non-restartable contract holds; the
++		// reason, failureClass and failureOwner carry the provider attribution.
++		return result("failed", providerFailure.reason ?? FAILURE_KIND.PROVIDER_ERROR, STATUS.FAILED, "provider", "provider");
++	}
+ 	if (exitCode === 0) {
+ 		return protocolComplete
+ 			? result("completed", "normal_exit", STATUS.COMPLETED, null, null)
+diff --git a/skill-source/scripts/delegate.mjs b/skill-source/scripts/delegate.mjs
+index 379c811..8265d30 100644
+--- a/skill-source/scripts/delegate.mjs
++++ b/skill-source/scripts/delegate.mjs
+@@ -21,6 +21,9 @@ import {
+ 	decideRestart,
+ 	evaluateProtocol,
+ 	evaluateHealthStatus,
++	extractUsageTokens,
++	accumulateUsage,
++	providerFailureEvidence,
+ 	isLinuxProcessRunningFromStat,
+ 	normalizeRunMetadata,
+ 	parsePorcelainV1Z,
+@@ -31,7 +34,10 @@ import {
+ 	recordRestarting,
+ 	recordRepeatedToolFailure,
+ 	recordTerminal,
++	recordUsage,
+ 	recordValidEvent,
++	stepStallTracking,
++	tokenBudgetExceeded,
+ 	shouldStopForNoChange,
+ 	splitUtf8ByBytes,
+ 	stepRunawayTurnTracking,
+@@ -84,7 +90,7 @@ function parseArgs(argv) {
+ 		"--autonomous-max-continuations", "--autonomous-max-turns", "--autonomous-max-tokens",
+ 		"--startup-grace-ms", "--idle-timeout-ms", "--max-infra-restarts", "--restart-delay-ms",
+ 		"--no-change-timeout-ms", "--no-change-max-tool-calls", "--repeated-tool-failure-limit", "--status-dir",
+-		"--runaway-turns-limit",
++		"--runaway-turns-limit", "--max-total-tokens", "--stall-tool-calls",
+ 	]);
+ 	for (let i = 0; i < argv.length; i++) {
+ 		const arg = argv[i];
+@@ -266,14 +272,41 @@ function resolveWslGitContext(cwd, wslCwd) {
+ 		if (error?.code !== "ENOENT") fail(`Cannot inspect Git metadata: ${error.message}`);
+ 	}
+ 	const command = environment.length > 0
+-		? ["env", ...environment, "git", "status", "--porcelain"]
+-		: ["git", "status", "--porcelain"];
++		? ["env", ...environment, "git", "-c", "core.autocrlf=false", "status", "--porcelain"]
++		: ["git", "-c", "core.autocrlf=false", "status", "--porcelain"];
+ 	const cmd = `cd ${shellQuote(wslCwd)} && ${shellJoin(command)}`;
+ 	const result = runWslBashSync(cmd);
+ 	if (result.status !== 0) {
+ 		fail(`WSL Git preflight failed for ${cwd}: ${(result.stderr || result.stdout).trim()}`);
+ 	}
+-	return { environment, mode, baseline: result.stdout };
++	const zCommand = environment.length > 0
++		? ["env", ...environment, "git", "-c", "core.autocrlf=false", "status", "--porcelain=v1", "-z"]
++		: ["git", "-c", "core.autocrlf=false", "status", "--porcelain=v1", "-z"];
++	const zResult = runWslBashSync(`cd ${shellQuote(wslCwd)} && ${shellJoin(zCommand)}`);
++	const baselinePaths = zResult.status === 0 ? parsePorcelainV1Z(zResult.stdout) : parsePorcelainPaths(result.stdout);
++	return { environment, mode, baseline: result.stdout, baselinePaths };
++}
++
++// Fallback path extraction for plain (non -z) porcelain text. Only used when the
++// NUL-separated probe fails; the -z form is authoritative.
++function parsePorcelainPaths(text) {
++	return [...new Set(
++		String(text ?? "")
++			.split(/\r?\n/)
++			.filter((line) => line.trim() !== "")
++			.map((line) => line.slice(3).trim().replaceAll("\\", "/"))
++			.filter(Boolean),
++	)];
++}
++
++// Compare worktree states as path sets. Line-ending-only differences (a CRLF
++// working tree over LF blobs) must not read as a real change.
++function samePathSet(left, right) {
++	return normalizedPathKey(left) === normalizedPathKey(right);
++}
++
++function normalizedPathKey(paths) {
++	return [...new Set((paths ?? []).map((path) => String(path).replaceAll("\\", "/")))].sort().join("\n");
+ }
+ 
+ function isPathInside(parent, candidate) {
+@@ -530,6 +563,14 @@ const runawayTurnsLimit = parseIntOption(
+ 	"--runaway-turns-limit",
+ 	{ min: 0, max: 10 },
+ );
++// Opt-in budget/stall watchdogs. 0 or unset disables them, so existing
++// invocations keep their current behaviour.
++const maxTotalTokens = options.maxTotalTokens === undefined
++	? null
++	: parseIntOption(options.maxTotalTokens, "--max-total-tokens", { min: 1 });
++const stallToolCallsLimit = options.stallToolCalls === undefined
++	? 0
++	: parseIntOption(options.stallToolCalls, "--stall-tool-calls", { min: 0, max: 100000 });
+ const autonomousMaxContinuations = parseIntOption(options.autonomousMaxContinuations ?? DEFAULT_AUTONOMOUS_MAX_CONTINUATIONS, "--autonomous-max-continuations", { min: 1 });
+ const autonomousMaxTurns = options.autonomousMaxTurns === undefined
+ 	? null
+@@ -601,8 +642,12 @@ const runManifestPath = join(outDir, "run-manifest.json");
+ const runtimeBinDir = join(outDir, "runtime-bin");
+ const events = createWriteStream(eventsPath, { encoding: "utf8" });
+ const errors = createWriteStream(stderrPath, { encoding: "utf8" });
+-if (options.requireChange && gitContext.baseline !== "") {
+-	fail("--require-change requires a clean delegated worktree");
++if (options.requireChange) {
++	const preflight = currentGitRealChangedPaths();
++	if (!preflight.ok) fail("Cannot capture Git baseline for --require-change");
++	if (preflight.paths.length > 0) {
++		fail("--require-change requires a clean delegated worktree");
++	}
+ }
+ const primeVersion = readPrimeVersion();
+ 
+@@ -728,6 +773,8 @@ let health = createHealth({
+ 	restartDelayMs,
+ 	overallTimeoutMs: timeoutMs,
+ 	maxInfraRestarts,
++	maxTotalTokens,
++	stallToolCallsLimit,
+ 	processHost: WSL_MODE ? "wsl" : "windows",
+ });
+ atomicWriteJson(healthPath, health);
+@@ -779,6 +826,10 @@ let currentTurnToolCalls = 0;
+ let currentTurnHadText = false;
+ let runawayStreak = 0;
+ let runawayTurnsObserved = 0;
++let stallToolCalls = 0;
++let lastWorktreeSignature = null;
++let totalTokens = 0;
++let attemptTokens = 0;
+ 
+ function flushHealth() {
+ 	if (healthWriteTimer) {
+@@ -891,7 +942,13 @@ function processEventLine(rawLine) {
+ 
+ function onValidEvent(event) {
+ 	if (forcedTerminalReason) return;
+-	if ([FAILURE_KIND.REPEATED_TOOL_FAILURE, FAILURE_KIND.MAX_TURNS_EXHAUSTED, FAILURE_KIND.RUNAWAY_TURNS].includes(pendingCondition)) return;
++	if ([
++		FAILURE_KIND.REPEATED_TOOL_FAILURE,
++		FAILURE_KIND.MAX_TURNS_EXHAUSTED,
++		FAILURE_KIND.RUNAWAY_TURNS,
++		FAILURE_KIND.TOKEN_BUDGET,
++		FAILURE_KIND.STALL_NO_CHANGE,
++	].includes(pendingCondition)) return;
+ 	const wasFirstEvent = !firstEventSeen;
+ 	firstEventSeen = true;
+ 	if (wasFirstEvent && requestedTransport !== "rpc") armNoChangeTimer();
+@@ -916,7 +973,7 @@ function onValidEvent(event) {
+ 			terminateChild(porcelain.error);
+ 			return;
+ 		}
+-		if (porcelain.value !== gitContext.baseline) {
++		if (worktreeChangedSinceBaseline(porcelain)) {
+ 			health = updateHealth(health, { changeDetectedAt: new Date(now).toISOString(), lastReason: "change_detected", now });
+ 			clearTimeout(noChangeTimer);
+ 			noChangeTimer = null;
+@@ -933,6 +990,42 @@ function onValidEvent(event) {
+ 			return;
+ 		}
+ 	}
++	// Post-change stall watchdog: after the first worktree change, count tool
++	// calls that produce no further change. Opt-in via --stall-tool-calls.
++	if (stallToolCallsLimit > 0 && toolCall) {
++		const porcelain = currentGitPorcelain();
++		if (!porcelain.ok) {
++			forcedTerminalReason = porcelain.error;
++			terminateChild(porcelain.error);
++			return;
++		}
++		const changedSinceBaseline = worktreeChangedSinceBaseline(porcelain);
++		const signature = worktreeSignature(porcelain);
++		// "changed" means new work: the worktree moved past the last observed
++		// state. Until the first change the no-change timer owns the decision.
++		const changed = changedSinceBaseline && signature !== lastWorktreeSignature;
++		lastWorktreeSignature = signature;
++		const step = changedSinceBaseline
++			? stepStallTracking({ stall: stallToolCalls, limit: stallToolCallsLimit, toolCall: true, changed })
++			: { stall: 0, stop: false, reason: "no_change_yet" };
++		stallToolCalls = step.stall;
++		health = updateHealth(health, {
++			stallToolCalls,
++			lastWorktreeChangeAt: changed ? new Date(now).toISOString() : health.lastWorktreeChangeAt,
++			now,
++		});
++		if (step.stop) {
++			pendingCondition = FAILURE_KIND.STALL_NO_CHANGE;
++			appendSyntheticEvent({
++				kind: FAILURE_KIND.STALL_NO_CHANGE,
++				limit: stallToolCallsLimit,
++				observed: stallToolCalls,
++				lastWorktreeChangeAt: health.lastWorktreeChangeAt,
++			});
++			terminateChild(FAILURE_KIND.STALL_NO_CHANGE);
++			return;
++		}
++	}
+ 	if (turnStart) {
+ 		currentTurnToolCalls = 0;
+ 		currentTurnHadText = false;
+@@ -944,6 +1037,23 @@ function onValidEvent(event) {
+ 		currentTurnHadText = currentTurnHadText || assistantText(event.message).length > 0;
+ 	}
+ 	if (event?.type === "turn_end") {
++		const usage = extractUsageTokens(event);
++		if (usage) {
++			health = recordUsage(health, usage, { now });
++			totalTokens = health.totalTokens ?? 0;
++			attemptTokens = health.attemptTokens ?? 0;
++			if (tokenBudgetExceeded({ maxTotalTokens, totalTokens })) {
++				pendingCondition = FAILURE_KIND.TOKEN_BUDGET;
++				appendSyntheticEvent({
++					kind: FAILURE_KIND.TOKEN_BUDGET,
++					limit: maxTotalTokens,
++					observed: totalTokens,
++					attemptTokens,
++				});
++				terminateChild(FAILURE_KIND.TOKEN_BUDGET);
++				return;
++			}
++		}
+ 		const message = event?.message ?? null;
+ 		const step = stepRunawayTurnTracking({
+ 			streak: runawayStreak,
+@@ -1059,7 +1169,7 @@ function onNoChangeTimeout() {
+ 		terminateChild(porcelain.error);
+ 		return;
+ 	}
+-	if (porcelain.value !== gitContext.baseline) {
++	if (worktreeChangedSinceBaseline(porcelain)) {
+ 		health = updateHealth(health, {
+ 			changeDetectedAt: new Date().toISOString(),
+ 			lastReason: "change_detected",
+@@ -1168,14 +1278,75 @@ function spawnAttempt() {
+ 
+ function currentGitPorcelain() {
+ 	const command = gitContext.environment.length > 0
+-		? ["env", ...gitContext.environment, "git", "status", "--porcelain"]
+-		: ["git", "status", "--porcelain"];
++		? ["env", ...gitContext.environment, "git", "-c", "core.autocrlf=false", "status", "--porcelain"]
++		: ["git", "-c", "core.autocrlf=false", "status", "--porcelain"];
+ 	const cmd = `cd ${shellQuote(wslCwd)} && ${shellJoin(command)}`;
+ 	const result = runWslBashSync(cmd, { timeout: 60000 });
+ 	if (result.status !== 0 || result.error) {
+ 		return { ok: false, error: "git_status_failed" };
+ 	}
+-	return { ok: true, value: result.stdout };
++	return { ok: true, value: result.stdout, paths: parsePorcelainPaths(result.stdout) };
++}
++
++// Real (non-line-ending) changes: unstaged and staged diffs that ignore CR at
++// end of line, plus untracked files. A CRLF working tree over LF blobs must not
++// count as dirty.
++function currentGitRealChangedPaths() {
++	const gitFor = (args) => (gitContext.environment.length > 0
++		? ["env", ...gitContext.environment, "git", "-c", "core.autocrlf=false", ...args]
++		: ["git", "-c", "core.autocrlf=false", ...args]);
++	// --numstat is required: git 2.34 prints --name-only output even when every
++	// hunk is an EOL-only difference, so --ignore-cr-at-eol cannot filter it.
++	const probes = [
++		gitFor(["diff", "--ignore-cr-at-eol", "--numstat", "-z"]),
++		gitFor(["diff", "--cached", "--ignore-cr-at-eol", "--numstat", "-z"]),
++	];
++	const cmd = `cd ${shellQuote(wslCwd)} && ${probes.map((probe) => shellJoin(probe)).join(" ; ")} ; ${shellJoin(gitFor(["ls-files", "--others", "--exclude-standard", "-z"]))}`;
++	const result = runWslBashSync(cmd, { timeout: 60000 });
++	if (result.status !== 0 || result.error) {
++		return { ok: false, error: "git_status_failed" };
++	}
++	const paths = [...new Set(parseNumstatPaths(result.stdout).map((path) => path.replaceAll("\\", "/")))];
++	return { ok: true, paths };
++}
++
++// Parse NUL-separated `git diff --numstat -z` output into changed paths.
++// Records are "added	deleted	path" or "added	deleted	 old new" for renames.
++function parseNumstatPaths(text) {
++	const tokens = String(text ?? "").split("\0");
++	const paths = [];
++	for (let index = 0; index < tokens.length; index++) {
++		const token = tokens[index];
++		if (token === "") continue;
++		if (token.includes("\t")) {
++			const path = token.slice(token.lastIndexOf("\t") + 1);
++			if (path !== "") paths.push(path);
++			continue;
++		}
++		// Rename: the token that held tab-separated counts was empty, so the next
++		// two tokens are the old and the new path.
++		const next = tokens[index + 2];
++		if (next) {
++			paths.push(next);
++			index += 2;
++		}
++	}
++	return paths;
++}
++
++// Stable fingerprint of the current worktree state, used to detect "no new work"
++// between consecutive tool calls.
++function worktreeSignature(porcelain) {
++	const paths = porcelain.paths ?? parsePorcelainPaths(porcelain.value);
++	return createHash("sha256").update(`${normalizedPathKey(paths)}|${porcelain.value ?? ""}`).digest("hex");
++}
++
++// True when the worktree differs from the attempt-1 baseline by a real change.
++function worktreeChangedSinceBaseline(porcelain) {
++	if (porcelain.paths && gitContext.baselinePaths) {
++		return !samePathSet(porcelain.paths, gitContext.baselinePaths);
++	}
++	return porcelain.value !== gitContext.baseline;
+ }
+ 
+ function currentGitChangedPaths() {
+@@ -1261,6 +1432,10 @@ async function onChildClose(code, signal) {
+ 	noChangeTimer = null;
+ 
+ 	const protocol = evaluateProtocol(attemptProtocol);
++	// A runtime that exhausted its own provider retries leaves a balanced event
++	// stream, so the protocol check alone cannot explain the failure. Prefer the
++	// provider evidence so the run is not misattributed to the worker.
++	const providerFailure = providerFailureEvidence(protocol);
+ 	let classification = classifyChildExit({
+ 		exitCode: code,
+ 		signal,
+@@ -1270,10 +1445,18 @@ async function onChildClose(code, signal) {
+ 		timedOut,
+ 		spawnFailed,
+ 		protocolComplete: protocol.complete,
++		providerFailure,
+ 	});
+ 	finalProtocol = protocol;
+ 	lastClassification = classification;
+ 
++	health = updateHealth(health, {
++		providerRetryCount: protocol.autoRetryStartCount ?? 0,
++		providerRetryFailureCount: protocol.autoRetryFailureCount ?? 0,
++		providerErrorText: protocol.providerErrorText ?? null,
++		now: Date.now(),
++	});
++
+ 	attempts[attempts.length - 1] = {
+ 		...attempts[attempts.length - 1],
+ 		finishedAt: new Date().toISOString(),
+@@ -1303,7 +1486,7 @@ async function onChildClose(code, signal) {
+ 	}
+ 	if (transportMode === "inline" && finalText.trim() === "task_integrity_mismatch") {
+ 		const porcelainResult = currentGitPorcelain();
+-		if (!porcelainResult.ok || porcelainResult.value !== gitContext.baseline || options.noTools || inlineFallbackUsed) {
++		if (!porcelainResult.ok || worktreeChangedSinceBaseline(porcelainResult) || options.noTools || inlineFallbackUsed) {
+ 			finalize(STATUS.FAILED, "task_integrity_mismatch", "inline_integrity_fallback_unavailable", porcelainResult.ok ? porcelainResult.value : undefined);
+ 			return;
+ 		}
+@@ -1327,7 +1510,7 @@ async function onChildClose(code, signal) {
+ 	// A verification command must not supply the change the worker was required to make.
+ 	if (classification.kind === "completed" && options.requireChange) {
+ 		const beforeGates = currentGitPorcelain();
+-		if (!beforeGates.ok || beforeGates.value === gitContext.baseline) {
++		if (!beforeGates.ok || !worktreeChangedSinceBaseline(beforeGates)) {
+ 			const reason = beforeGates.ok ? "required_change_missing" : beforeGates.error;
+ 			lastClassification = {
+ 				kind: "failed", reason, terminalStatus: STATUS.FAILED,
+@@ -1420,7 +1603,7 @@ async function onChildClose(code, signal) {
+ 			finalize(STATUS.FAILED, porcelainResult.error, "git_status_failed");
+ 			return;
+ 		}
+-		if (porcelainResult.value !== gitContext.baseline) {
++		if (worktreeChangedSinceBaseline(porcelainResult)) {
+ 			lastClassification = {
+ 				kind: "failed",
+ 				reason: "read_only_violation",
+@@ -1449,7 +1632,7 @@ async function onChildClose(code, signal) {
+ 			finalize(STATUS.FAILED, porcelainResult.error, "git_status_failed");
+ 			return;
+ 		}
+-		if (porcelainResult.value === gitContext.baseline) {
++		if (!worktreeChangedSinceBaseline(porcelainResult)) {
+ 			lastClassification = {
+ 				kind: "failed",
+ 				reason: "required_change_missing",
+@@ -1487,7 +1670,7 @@ async function onChildClose(code, signal) {
+ 		return;
+ 	}
+ 	const porcelain = porcelainResult.value;
+-	const worktreeMatchesBaseline = porcelain === gitContext.baseline;
++	const worktreeMatchesBaseline = !worktreeChangedSinceBaseline(porcelainResult);
+ 	const restartDecision = decideRestart({
+ 		kind: classification.kind,
+ 		worktreeMatchesBaseline,
+@@ -1517,6 +1700,49 @@ async function onChildClose(code, signal) {
+ 	finalize(terminal, `${classification.kind}:${restartDecision.reason}`, restartDecision.reason, worktreeDiff);
+ }
+ 
++// Preserve unfinished worker edits. Written for every terminal status whose
++// worktree is dirty, so an interrupted or killed run keeps a reviewable patch
++// next to its summary instead of only a porcelain listing.
++function writeCandidatePatch(status, reason) {
++	const patchPath = join(outDir, "candidate.patch");
++	const gitFor = (args) => (gitContext.environment.length > 0
++		? ["env", ...gitContext.environment, "git", "-c", "core.autocrlf=false", ...args]
++		: ["git", "-c", "core.autocrlf=false", ...args]);
++	const diffResult = runWslBashSync(
++		`cd ${shellQuote(wslCwd)} && ${shellJoin(gitFor(["diff", "--binary"]))}`,
++		{ timeout: 60000, maxBuffer: 64 * 1024 * 1024 },
++	);
++	if (diffResult.status !== 0 || diffResult.error) return null;
++	const untrackedResult = runWslBashSync(
++		`cd ${shellQuote(wslCwd)} && ${shellJoin(gitFor(["ls-files", "--others", "--exclude-standard"]))}`,
++		{ timeout: 60000 },
++	);
++	const diff = String(diffResult.stdout ?? "");
++	const untracked = untrackedResult.status === 0
++		? String(untrackedResult.stdout ?? "").split(/\r?\n/).map((line) => line.trim()).filter(Boolean)
++		: [];
++	if (diff.trim() === "" && untracked.length === 0) return null;
++	const header = [
++		"# prime-agent-delegate candidate patch",
++		`# runId: ${runId}`,
++		`# status: ${status}`,
++		`# terminalReason: ${reason}`,
++		`# generatedAt: ${new Date().toISOString()}`,
++		"# Tracked changes: `git apply --binary candidate.patch`.",
++		"# Untracked files are listed only; add them manually.",
++		"",
++	].join("\n");
++	const untrackedBlock = untracked.length > 0
++		? `\n# untracked files (not included in this patch):\n${untracked.map((path) => `#   ${path}`).join("\n")}\n`
++		: "";
++	try {
++		writeFileSync(patchPath, `${header}${diff}${untrackedBlock}`, "utf8");
++	} catch {
++		return null;
++	}
++	return patchPath;
++}
++
+ function finalize(status, reason, decisionReason, worktreeDiff) {
+ 	if (finalized) return;
+ 	// Interrupts finalize synchronously, before the killed gate's close callback.
+@@ -1538,12 +1764,33 @@ function finalize(status, reason, decisionReason, worktreeDiff) {
+ 	clearTimeout(idleTimer);
+ 	idleTimer = null;
+ 
++	// Recompute from the accumulated events: the interrupt path never reaches
++	// onChildClose, so the snapshot taken at startup would otherwise be reported.
++	finalProtocol = evaluateProtocol(attemptProtocol);
++
+ 	terminalStatus = status;
+ 	terminalReason = reason;
+ 	finalExitCode = status === STATUS.COMPLETED ? 0 : 1;
+ 	health = recordTerminal(health, { status, reason });
+ 	flushHealth();
+ 
++	// Capture the worktree on every terminal path, including interrupts and
++	// watchdog kills, so unfinished worker edits stay auditable.
++	let worktreeChangedPaths = [];
++	let candidatePatchPath = null;
++	if (worktreeDiff === undefined) {
++		const captured = currentGitPorcelain();
++		if (captured.ok && worktreeChangedSinceBaseline(captured)) {
++			worktreeDiff = captured.value;
++			worktreeChangedPaths = captured.paths ?? parsePorcelainPaths(captured.value);
++		}
++	} else if (typeof worktreeDiff === "string" && worktreeDiff.trim() !== "") {
++		worktreeChangedPaths = parsePorcelainPaths(worktreeDiff);
++	}
++	if (typeof worktreeDiff === "string" && worktreeDiff.trim() !== "") {
++		candidatePatchPath = writeCandidatePatch(status, reason);
++	}
++
+ 	// Marker for later worktree cleanup. Written after all Git checks and
+ 	// diff capture so it never affects read-only or allowlist validation.
+ 	const taskCompleteMarker = {
+@@ -1581,6 +1828,20 @@ function finalize(status, reason, decisionReason, worktreeDiff) {
+ 		noChangeTimeoutMs,
+ 		noChangeMaxToolCalls,
+ 		repeatedToolFailureLimit,
++		maxTotalTokens,
++		totalTokens: health.totalTokens ?? 0,
++		attemptTokens: health.attemptTokens ?? 0,
++		lastTurnTokens: health.lastTurnTokens ?? null,
++		tokenUsage: {
++			input: health.totalTokenInput ?? 0,
++			output: health.totalTokenOutput ?? 0,
++			cacheRead: health.totalTokenCacheRead ?? 0,
++			cacheWrite: health.totalTokenCacheWrite ?? 0,
++			total: health.totalTokens ?? 0,
++			cost: health.totalCost ?? null,
++		},
++		stallToolCallsLimit,
++		stallToolCalls,
+ 		taskChunkMaxBytes,
+ 		stagedContext: stagedContext
+ 			? {
+@@ -1615,6 +1876,7 @@ function finalize(status, reason, decisionReason, worktreeDiff) {
+ 		transport,
+ 		protocolComplete: finalProtocol.complete,
+ 		protocol: finalProtocol,
++		providerFailure: providerFailureEvidence(finalProtocol),
+ 		requireChange: options.requireChange,
+ 		allowedChanges: options.allowedChanges,
+ 		unauthorizedChanges: finalUnauthorizedChanges,
+@@ -1624,8 +1886,11 @@ function finalize(status, reason, decisionReason, worktreeDiff) {
+ 		parseErrors,
+ 		finalText,
+ 		worktreeDiff,
++		worktreeChangedPaths,
++		partialWorktreePreserved: Boolean(candidatePatchPath),
+ 		healthPath,
+-		artifacts: { eventsPath, stderrPath, summaryPath, auditSummaryPath, workerPromptPath, healthPath, runManifestPath, ...(stagedContext ? { stagedContextManifestPath: join(stagedContext.contextDir, "manifest.json") } : {}) },
++		candidatePatchPath,
++		artifacts: { eventsPath, stderrPath, summaryPath, auditSummaryPath, workerPromptPath, healthPath, runManifestPath, ...(candidatePatchPath ? { candidatePatchPath } : {}), ...(stagedContext ? { stagedContextManifestPath: join(stagedContext.contextDir, "manifest.json") } : {}) },
+ 	};
+ 	writeFileSync(summaryPath, `${JSON.stringify(summary, null, 2)}\n`, "utf8");
+ 	let pendingStreams = 2;
+diff --git a/tests/fake-prime-agent.mjs b/tests/fake-prime-agent.mjs
+index b1050b6..0ba7cb3 100644
+--- a/tests/fake-prime-agent.mjs
++++ b/tests/fake-prime-agent.mjs
+@@ -20,6 +20,17 @@ const cwdIndex = args.indexOf("--cwd");
+ const cwd = cwdIndex >= 0 ? args[cwdIndex + 1] : null;
+ function makeChange() {
+ 	if (["no-change", "hang-after-prompt", "hang-with-descendant"].includes(scenario)) return;
++	if (scenario === "change-then-hang") {
++		// Partial work, then hang: used to prove an interrupted run keeps its diff.
++		if (cwd && existsSync(cwd)) {
++			writeFileSync(
++				join(cwd, process.env.PRIME_AGENT_DELEGATE_FAKE_CHANGE ?? "fake-prime-output.txt"),
++				"partial work before interrupt\n",
++				"utf8",
++			);
++		}
++		return;
++	}
+ 	if (!(args.includes("--autonomous") || process.env.PRIME_AGENT_DELEGATE_FAKE_FORCE_CHANGE === "1") || !cwd || !existsSync(cwd)) return;
+ 	writeFileSync(
+ 		join(cwd, process.env.PRIME_AGENT_DELEGATE_FAKE_CHANGE ?? "fake-prime-output.txt"),
+@@ -93,6 +104,55 @@ function emitScenario({ includeSession = true } = {}) {
+ 		}
+ 		return;
+ 	}
++	if (scenario === "provider-retry-exhausted") {
++		// Balanced stream, exit zero: only the auto_retry events reveal the fault.
++		if (includeSession) emit({ type: "session", version: 3 });
++		const providerError = "400 Provider error 400: MissingSessionID";
++		for (let attempt = 1; attempt <= 3; attempt++) {
++			emit({ type: "auto_retry_start", attempt, maxAttempts: 3, delayMs: 500, errorMessage: providerError });
++			emit({ type: "agent_start" });
++			emit({ type: "turn_start", turn: attempt });
++			emit({ type: "turn_end", turn: attempt, message: { role: "assistant", content: [], usage: { input: 100, output: 10, totalTokens: 110 } } });
++			emit({ type: "agent_end", messages: [] });
++			emit({ type: "auto_retry_end", attempt, success: false, finalError: providerError });
++		}
++		return;
++	}
++	if (scenario === "usage-turns") {
++		if (includeSession) emit({ type: "session", version: 3 });
++		emit({ type: "agent_start" });
++		for (let turn = 1; turn <= 3; turn++) {
++			emit({ type: "turn_start", turn });
++			emit({
++				type: "turn_end",
++				turn,
++				message: {
++					role: "assistant",
++					content: [{ type: "text", text: `turn ${turn}` }],
++					usage: { input: 1000, output: 200, cacheRead: 10, cacheWrite: 5, totalTokens: 1215, cost: 0.01 },
++				},
++			});
++		}
++		emit({ type: "agent_end", messages: [] });
++		return;
++	}
++	if (scenario === "stall-after-change") {
++		if (includeSession) emit({ type: "session", version: 3 });
++		emit({ type: "agent_start" });
++		makeChange();
++		emit({ type: "turn_start", turn: 1 });
++		emit({ type: "tool_execution_start", toolCallId: "tool-change", toolName: "write" });
++		emit({ type: "tool_execution_end", toolCallId: "tool-change", toolName: "write", result: { content: "written" } });
++		emit({ type: "turn_end", turn: 1 });
++		// Then keep calling tools without touching the worktree again.
++		for (let index = 1; index <= 12; index++) {
++			emit({ type: "turn_start", turn: index + 1 });
++			emit({ type: "tool_execution_start", toolCallId: `tool-idle-${index}`, toolName: "ipython" });
++			emit({ type: "tool_execution_end", toolCallId: `tool-idle-${index}`, toolName: "ipython", result: { content: "nothing changed" } });
++			emit({ type: "turn_end", turn: index + 1 });
++		}
++		return;
++	}
+ 	if (scenario === "max-turns") {
+ 		if (includeSession) emit({ type: "session", version: 3 });
+ 		emit({ type: "agent_start" });
+@@ -173,7 +233,7 @@ if (args[args.indexOf("--mode") + 1] === "rpc") {
+ 					}
+ 					makeChange();
+ 					emit({ id: command.id, type: "response", command: "prompt", success: true });
+-					if (scenario === "hang-after-prompt" || scenario === "hang-with-descendant") {
++					if (scenario === "change-then-hang" || scenario === "hang-after-prompt" || scenario === "hang-with-descendant") {
+ 						// Emit one event so the delegate sees a live agent, then hang without changes.
+ 						emit({ type: "turn_start" });
+ 						if (scenario === "hang-with-descendant") {
+diff --git a/tests/test-delegate-integration.mjs b/tests/test-delegate-integration.mjs
+index ad5d3a0..1f82556 100644
+--- a/tests/test-delegate-integration.mjs
++++ b/tests/test-delegate-integration.mjs
+@@ -1,18 +1,32 @@
+ import assert from "node:assert/strict";
+ import { createHash } from "node:crypto";
+-import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
++import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+ import { tmpdir } from "node:os";
+ import { dirname, join } from "node:path";
+ import { spawn, spawnSync } from "node:child_process";
+-import { test } from "node:test";
++import { after, test } from "node:test";
+ import { fileURLToPath } from "node:url";
+ 
++// Every fixture directory is registered here and removed once this file finishes,
++// so repeated suite runs do not accumulate directories in the temp root.
++const TEMP_ROOTS = [];
++
++function tempDir(prefix) {
++	const dir = mkdtempSync(join(tmpdir(), prefix));
++	TEMP_ROOTS.push(dir);
++	return dir;
++}
++
++after(() => {
++	for (const dir of TEMP_ROOTS) rmSync(dir, { recursive: true, force: true });
++});
++
+ const SCRIPT_DIR = dirname(fileURLToPath(import.meta.url));
+ const DELEGATE = join(SCRIPT_DIR, "..", "skill-source", "scripts", "delegate.mjs");
+ const FAKE_PRIME = join(SCRIPT_DIR, "fake-prime-agent.mjs");
+ 
+ function createRepo({ ignored = true } = {}) {
+-	const cwd = mkdtempSync(join(tmpdir(), "prime-delegate-int-"));
++	const cwd = tempDir("prime-delegate-int-");
+ 	const env = { ...process.env, GIT_DIR: undefined, GIT_WORK_TREE: undefined };
+ 	const git = (args) => spawnSync("git", args, { cwd, env, encoding: "utf8" });
+ 	assert.equal(git(["init", "-q"]).status, 0);
+@@ -25,7 +39,7 @@ function createRepo({ ignored = true } = {}) {
+ }
+ 
+ function runDelegate({ cwd, prompt, outDir, scenario = "normal", args = [], env = {} }) {
+-	const promptFile = join(mkdtempSync(join(tmpdir(), "prime-delegate-task-")), "task.md");
++	const promptFile = join(tempDir("prime-delegate-task-"), "task.md");
+ 	writeFileSync(promptFile, prompt, "utf8");
+ 	return spawnSync(process.execPath, [
+ 		DELEGATE,
+@@ -146,7 +160,7 @@ test("final autonomous gate writes are included in final change allowlist", () =
+ test("final autonomous gate reaps descendants after a successful shell exit", () => {
+ 	const cwd = createRepo();
+ 	const outDir = join(cwd, ".prime-delegate", "gate");
+-	const pidFile = join(mkdtempSync(join(tmpdir(), "prime-gate-pid-")), "descendant.pid");
++	const pidFile = join(tempDir("prime-gate-pid-"), "descendant.pid");
+ 	const result = runDelegate({ cwd, outDir, prompt: "gate fixture", args: [
+ 		"--autonomous", "--require-change", "--autonomous-gate", `sleep 60 & echo $! > '${pidFile}'; exit 0`,
+ 	] });
+@@ -188,7 +202,7 @@ test("final autonomous gate cannot supply a missing worker change", () => {
+ for (const stop of ["timeout", "SIGTERM"]) test(`final autonomous gate ${stop} terminates descendants`, async () => {
+ 	const cwd = createRepo();
+ 	const outDir = join(cwd, ".prime-delegate", "gate");
+-	const fixture = mkdtempSync(join(tmpdir(), "prime-gate-stop-"));
++	const fixture = tempDir("prime-gate-stop-");
+ 	const promptFile = join(fixture, "task.md");
+ 	const pidFile = join(fixture, "descendant.pid");
+ 	writeFileSync(promptFile, "gate fixture");
+@@ -227,7 +241,7 @@ for (const stop of ["timeout", "SIGTERM"]) test(`final autonomous gate ${stop} t
+ test("LF linked worktrees preserve clean, dirty, and read-only gates", () => {
+ 	const repo = createRepo();
+ 	for (const mode of ["allowed", "dirty", "read-only"]) {
+-		const cwd = join(mkdtempSync(join(tmpdir(), "prime-delegate-linked-")), "worktree");
++		const cwd = join(tempDir("prime-delegate-linked-"), "worktree");
+ 		const created = spawnSync("git", [
+ 			"-c", "core.autocrlf=false", "-c", "core.eol=lf",
+ 			"worktree", "add", "--detach", cwd, "HEAD",
+@@ -620,6 +634,174 @@ test("--transport invalid exits with code 2 before creating out-dir", () => {
+ 	assert.equal(existsSync(outDir), false);
+ });
+ 
++test("provider retries that never recover are attributed to the provider", () => {
++	// The event stream of this scenario is complete and balanced. Only the
++	// auto_retry events show that the provider, not the worker, failed.
++	const cwd = createRepo();
++	const outDir = join(cwd, ".prime-delegate", "runs", "provider-retry-exhausted");
++	const result = runDelegate({ cwd, outDir, scenario: "provider-retry-exhausted", prompt: "provider retries" });
++	const summary = json(join(outDir, "summary.json"));
++	assert.equal(summary.protocolComplete, true, JSON.stringify(summary.protocol));
++	assert.equal(summary.terminalReason, "provider_error");
++	assert.equal(summary.failureClass, "provider");
++	assert.equal(summary.failureOwner, "provider");
++	assert.equal(summary.protocol.autoRetryStartCount, 3);
++	assert.equal(summary.protocol.autoRetryFailureCount, 3);
++	assert.match(summary.providerFailure.detail, /MissingSessionID/);
++	// Provider faults are classified but stay non-restartable by contract.
++	assert.equal(summary.status, "failed");
++	assert.equal(summary.restartCount, 0);
++});
++
++test("token totals are recorded in the summary and audit", () => {
++	const cwd = createRepo();
++	const outDir = join(cwd, ".prime-delegate", "runs", "usage-turns");
++	const result = runDelegate({ cwd, outDir, scenario: "usage-turns", prompt: "usage turns" });
++	assert.equal(result.status, 0, result.stderr);
++	const summary = json(join(outDir, "summary.json"));
++	assert.equal(summary.totalTokens, 3 * 1215);
++	assert.equal(summary.tokenUsage.total, 3 * 1215);
++	assert.equal(summary.tokenUsage.input, 3000);
++	assert.equal(summary.tokenUsage.output, 600);
++	assert.equal(summary.lastTurnTokens, 1215);
++	assert.equal(summary.maxTotalTokens, null);
++});
++
++test("--max-total-tokens stops the run once the budget is spent", () => {
++	const cwd = createRepo();
++	const outDir = join(cwd, ".prime-delegate", "runs", "token-budget");
++	const result = runDelegate({
++		cwd,
++		outDir,
++		scenario: "usage-turns",
++		prompt: "usage turns with a budget",
++		args: ["--max-total-tokens", "2000"],
++	});
++	assert.equal(result.status, 1, result.stderr);
++	const summary = json(join(outDir, "summary.json"));
++	assert.equal(summary.terminalReason, "token_budget_exhausted");
++	assert.equal(summary.failureClass, "budget");
++	assert.equal(summary.failureOwner, "delegate_skill");
++	assert.equal(summary.maxTotalTokens, 2000);
++	assert.ok(summary.totalTokens >= 2000);
++});
++
++test("--stall-tool-calls stops a worker that stops making new changes", () => {
++	const cwd = createRepo();
++	const outDir = join(cwd, ".prime-delegate", "runs", "stall-after-change");
++	const result = runDelegate({
++		cwd,
++		outDir,
++		scenario: "stall-after-change",
++		prompt: "change once, then only read",
++		args: [
++			"--stall-tool-calls", "3",
++			"--delegation-mode", "implement",
++			"--autonomous",
++			"--require-change",
++			"--allow-change", "fake-prime-output.txt",
++			"--autonomous-gate", "true",
++		],
++	});
++	assert.equal(result.status, 1, result.stderr);
++	const summary = json(join(outDir, "summary.json"));
++	assert.equal(summary.terminalReason, "stall_no_change");
++	assert.equal(summary.failureClass, "no_progress");
++	assert.equal(summary.failureOwner, "prime_agent");
++	assert.equal(summary.stallToolCallsLimit, 3);
++	assert.equal(summary.stallToolCalls, 3);
++	// The change made before the stall must survive.
++	assert.equal(existsSync(join(cwd, "fake-prime-output.txt")), true);
++});
++
++test("an interrupted run keeps its unfinished worktree changes", async () => {
++	const cwd = createRepo();
++	const outDir = join(cwd, ".prime-delegate", "runs", "interrupted-with-changes");
++	const promptFile = join(tempDir("prime-delegate-task-"), "task.md");
++	writeFileSync(promptFile, "change then hang", "utf8");
++	const child = spawn(process.execPath, [
++		DELEGATE,
++		"--wsl-mode",
++		"--cwd", cwd,
++		"--prompt-file", promptFile,
++		"--out-dir", outDir,
++		"--timeout-ms", "20000",
++		"--startup-grace-ms", "5000",
++		"--idle-timeout-ms", "8000",
++		"--max-infra-restarts", "0",
++		"--delegation-mode", "implement",
++		"--autonomous",
++		"--require-change",
++		"--allow-change", "fake-prime-output.txt",
++		"--autonomous-gate", "true",
++	], {
++		encoding: "utf8",
++		env: {
++			...process.env,
++			GIT_DIR: undefined,
++			GIT_WORK_TREE: undefined,
++			PRIME_AGENT_DELEGATE_TEST_MODE: "1",
++			PRIME_AGENT_DELEGATE_TEST_EXEC: FAKE_PRIME,
++			PRIME_AGENT_DELEGATE_FAKE_SCENARIO: "change-then-hang",
++		},
++		stdio: ["ignore", "pipe", "pipe"],
++	});
++	const exited = new Promise((resolveExit) => child.on("close", (code, signal) => resolveExit({ code, signal })));
++	const healthPath = join(outDir, "health.json");
++	const deadline = Date.now() + 15000;
++	while (!existsSync(healthPath) && Date.now() < deadline) {
++		await new Promise((tick) => setTimeout(tick, 100));
++	}
++	// Wait until the partial change is on disk before interrupting.
++	const changed = join(cwd, "fake-prime-output.txt");
++	while (!existsSync(changed) && Date.now() < deadline) {
++		await new Promise((tick) => setTimeout(tick, 100));
++	}
++	assert.equal(existsSync(changed), true, "partial change should exist before SIGINT");
++	child.kill("SIGINT");
++	const result = await exited;
++	assert.equal(result.code, 1, `exit code, signal=${result.signal}`);
++
++	const summary = json(join(outDir, "summary.json"));
++	// The existing interrupt contract must not change.
++	assert.equal(summary.status, "failed");
++	assert.equal(summary.terminalReason, "interrupted");
++	assert.equal(summary.failureClass, "process");
++	assert.equal(summary.failureOwner, "environment");
++	// New guarantee: the unfinished diff is captured, not dropped.
++	assert.match(summary.worktreeDiff ?? "", /fake-prime-output\.txt/);
++	assert.ok(summary.worktreeChangedPaths.includes("fake-prime-output.txt"));
++	assert.equal(summary.partialWorktreePreserved, true);
++	const patchPath = join(outDir, "candidate.patch");
++	assert.equal(existsSync(patchPath), true);
++	assert.match(readFileSync(patchPath, "utf8"), /fake-prime-output\.txt|Untracked|prime-agent-delegate candidate patch/);
++	assert.ok(summary.artifacts.candidatePatchPath);
++	assert.equal(existsSync(changed), true);
++});
++
++test("a CRLF working tree over LF blobs is not a change", () => {
++	const cwd = createRepo();
++	// Simulate the Windows checkout: CRLF on disk, LF in the index.
++	const env = { ...process.env, GIT_DIR: undefined, GIT_WORK_TREE: undefined };
++	writeFileSync(join(cwd, "crlf.txt"), "line one\r\nline two\r\n", "utf8");
++	spawnSync("git", ["add", "crlf.txt"], { cwd, env });
++	spawnSync("git", [
++		"-c", "core.autocrlf=false",
++		"update-index", "--cacheinfo", "100644", spawnSync("git", ["hash-object", "-w", "--stdin"], { cwd, env, input: "line one\nline two\n", encoding: "utf8" }).stdout.trim(), "crlf.txt",
++	], { cwd, env });
++	spawnSync("git", ["commit", "-q", "-m", "crlf fixture"], { cwd, env });
++	assert.match(spawnSync("git", ["status", "--porcelain"], { cwd, env, encoding: "utf8" }).stdout, /crlf\.txt/);
++
++	// --require-change must accept this worktree as clean.
++	const outDir = join(cwd, ".prime-delegate", "runs", "crlf-clean");
++	const result = runDelegate({ cwd, outDir, scenario: "no-change", prompt: "crlf baseline", args: ["--require-change", "--autonomous", "--autonomous-gate", "true", "--delegation-mode", "implement"] });
++	assert.notEqual(result.status, 2, result.stderr);
++	assert.doesNotMatch(result.stderr ?? "", /requires a clean delegated worktree/);
++	const summary = json(join(outDir, "summary.json"));
++	assert.equal(summary.terminalReason, "required_change_missing", JSON.stringify({ terminalReason: summary.terminalReason, diff: summary.worktreeDiff }));
++	assert.equal(summary.worktreeDiff, undefined);
++});
++
+ test("--prepare-command forwards transport and watchdog limits, including zero", () => {
+ 	const cwd = createRepo();
+ 	const outDir = join(cwd, ".prime-delegate", "runs", "prepare-cli");
+@@ -879,7 +1061,7 @@ test("Git ignore is fail-closed while an external out-dir remains valid", () =>
+ 	assert.equal(blocked.status, 2);
+ 	assert.equal(existsSync(internal), false);
+ 
+-	const external = mkdtempSync(join(tmpdir(), "prime-delegate-out-"));
++	const external = tempDir("prime-delegate-out-");
+ 	const allowed = runDelegate({ cwd, outDir: external, prompt: "external output" });
+ 	assert.equal(allowed.status, 0, allowed.stderr);
+ 	assert.equal(existsSync(join(external, "run-manifest.json")), true);
+@@ -940,7 +1122,7 @@ test("production ignores a fake executable unless test mode is enabled", () => {
+ test("staged context is sealed with manifest and referenced by worker rules", () => {
+ 	const cwd = createRepo();
+ 	const outDir = join(cwd, ".prime-delegate", "runs", "staged-context");
+-	const contextDir = join(mkdtempSync(join(tmpdir(), "prime-delegate-ctx-")), "src");
++	const contextDir = join(tempDir("prime-delegate-ctx-"), "src");
+ 	mkdirSync(contextDir, { recursive: true });
+ 	const specSource = join(contextDir, "spec.md");
+ 	writeFileSync(specSource, Array.from({ length: 120 }, (_, i) => `line ${i + 1}`).join("\n"), "utf8");
+@@ -995,13 +1177,13 @@ test("staged context is sealed with manifest and referenced by worker rules", ()
+ test("staged context is opt-out via --no-staged-context and fails closed on missing sources", () => {
+ 	const cwd = createRepo();
+ 	const outDir = join(cwd, ".prime-delegate", "runs", "staged-optout");
+-	const missing = join(mkdtempSync(join(tmpdir(), "prime-delegate-ctx-")), "absent.md");
++	const missing = join(tempDir("prime-delegate-ctx-"), "absent.md");
+ 	const result = runDelegate({ cwd, outDir, prompt: "opt", args: ["--stage-context", missing] });
+ 	assert.equal(result.status, 2);
+ 	assert.match(result.stderr, /--stage-context/);
+ 
+ 	const optOutDir = join(cwd, ".prime-delegate", "runs", "staged-optout-run");
+-	const existing = join(mkdtempSync(join(tmpdir(), "prime-delegate-ctx-")), "note.md");
++	const existing = join(tempDir("prime-delegate-ctx-"), "note.md");
+ 	writeFileSync(existing, "context body", "utf8");
+ 	const ok = runDelegate({ cwd, outDir: optOutDir, prompt: "opt out", args: ["--stage-context", existing, "--no-staged-context"] });
+ 	assert.equal(ok.status, 0, ok.stderr);
+@@ -1057,7 +1239,7 @@ test("inline threshold boundary and integrity manifest", () => {
+ test("SIGINT finalizes the run as interrupted with full artifacts", async () => {
+ 	const cwd = createRepo();
+ 	const outDir = join(cwd, ".prime-delegate", "runs", "sigint-interrupted");
+-	const promptFile = join(mkdtempSync(join(tmpdir(), "prime-delegate-task-")), "task.md");
++	const promptFile = join(tempDir("prime-delegate-task-"), "task.md");
+ 	writeFileSync(promptFile, "hang without changes", "utf8");
+ 	const child = spawn(process.execPath, [
+ 		DELEGATE,
+@@ -1108,8 +1290,8 @@ test("SIGINT finalizes the run as interrupted with full artifacts", async () =>
+ test("SIGINT terminates the complete WSL worker process group", async () => {
+ 	const cwd = createRepo();
+ 	const outDir = join(cwd, ".prime-delegate", "runs", "sigint-process-group");
+-	const promptFile = join(mkdtempSync(join(tmpdir(), "prime-delegate-task-")), "task.md");
+-	const descendantPidFile = join(mkdtempSync(join(tmpdir(), "prime-delegate-pid-")), "descendant.pid");
++	const promptFile = join(tempDir("prime-delegate-task-"), "task.md");
++	const descendantPidFile = join(tempDir("prime-delegate-pid-"), "descendant.pid");
+ 	writeFileSync(promptFile, "hang with descendant", "utf8");
+ 	const child = spawn(process.execPath, [
+ 		DELEGATE,
+diff --git a/tests/test-delegate-watchdog.mjs b/tests/test-delegate-watchdog.mjs
+index 5088682..3d17197 100644
+--- a/tests/test-delegate-watchdog.mjs
++++ b/tests/test-delegate-watchdog.mjs
+@@ -40,10 +40,16 @@ import {
+ 	recordProtocolParseError,
+ 	recordRestarting,
+ 	recordRepeatedToolFailure,
++	recordUsage,
++	accumulateUsage,
++	extractUsageTokens,
+ 	recordTerminal,
+ 	recordValidEvent,
++	providerFailureEvidence,
+ 	shouldStopForNoChange,
+ 	stepRunawayTurnTracking,
++	stepStallTracking,
++	tokenBudgetExceeded,
+ 	splitUtf8ByBytes,
+ 	terminalStatusFor,
+ } from "../skill-source/scripts/delegate-watchdog.mjs";
+@@ -368,6 +374,8 @@ test("protocol lifecycle requires complete balanced evidence", () => {
+ 	]) recordProtocolEvent(state, event);
+ 	assert.deepEqual(evaluateProtocol(state), {
+ 		complete: true,
++		incompleteReasons: [],
++		agentCycles: 1,
+ 		sessionCount: 1,
+ 		sessionVersion: 3,
+ 		agentStartCount: 1,
+@@ -379,9 +387,19 @@ test("protocol lifecycle requires complete balanced evidence", () => {
+ 		duplicateToolStarts: 0,
+ 		unmatchedToolEnds: 0,
+ 		malformedLines: 0,
++		lastEventType: "agent_end",
++		autoRetryStartCount: 0,
++		autoRetryEndCount: 0,
++		autoRetryFailureCount: 0,
++		autoRetryMaxAttempts: 0,
++		compactionCount: 0,
++		lastAutoRetryEndSuccess: null,
++		providerErrorText: null,
+ 	});
+ 	recordProtocolParseError(state);
+-	assert.equal(evaluateProtocol(state).complete, false);
++	const afterError = evaluateProtocol(state);
++	assert.equal(afterError.complete, false);
++	assert.deepEqual(afterError.incompleteReasons, ["malformed_lines"]);
+ });
+ 
+ test("protocol detects missing terminal and unmatched tools", () => {
+@@ -727,5 +745,122 @@ test("health helpers: isTerminal / isInfraFailure", () => {
+ 	assert.equal(isInfraFailure(FAILURE_KIND.STARTUP_TIMEOUT), true);
+ 	assert.equal(isInfraFailure(FAILURE_KIND.IDLE_TIMEOUT), true);
+ 	assert.equal(isInfraFailure(FAILURE_KIND.EXIT_BEFORE_FIRST_EVENT), true);
++	// Provider faults are classified but intentionally not retried by the delegate:
++	// the runtime already exhausted its own retry budget.
++	assert.equal(isInfraFailure(FAILURE_KIND.PROVIDER_ERROR), false);
+ 	assert.equal(isInfraFailure("failed"), false);
+ });
++
++test("protocol accepts several balanced agent cycles from retries and compaction", () => {
++	// Regression: a run that auto-retried three times and compacted its context
++	// still has a complete, balanced event stream. Requiring exactly one agent
++	// cycle used to report it as protocol_incomplete.
++	const state = createProtocolState();
++	recordProtocolEvent(state, { type: "session", version: 3 });
++	for (let cycle = 0; cycle < 4; cycle++) {
++		recordProtocolEvent(state, { type: "auto_retry_start", attempt: cycle + 1, maxAttempts: 4 });
++		recordProtocolEvent(state, { type: "agent_start" });
++		recordProtocolEvent(state, { type: "turn_start" });
++		recordProtocolEvent(state, { type: "turn_end" });
++		recordProtocolEvent(state, { type: "agent_end" });
++		recordProtocolEvent(state, { type: "auto_retry_end", attempt: cycle + 1, success: cycle === 3 });
++		if (cycle === 2) recordProtocolEvent(state, { type: "compaction_end" });
++	}
++	const result = evaluateProtocol(state);
++	assert.equal(result.complete, true);
++	assert.deepEqual(result.incompleteReasons, []);
++	assert.equal(result.agentCycles, 4);
++	assert.equal(result.autoRetryStartCount, 4);
++	assert.equal(result.compactionCount, 1);
++	assert.equal(providerFailureEvidence(result), null);
++});
++
++test("protocol reports explicit incomplete reasons", () => {
++	const state = createProtocolState();
++	recordProtocolEvent(state, { type: "session", version: 3 });
++	recordProtocolEvent(state, { type: "agent_start" });
++	recordProtocolEvent(state, { type: "turn_start" });
++	recordProtocolEvent(state, { type: "tool_execution_start", toolCallId: "call-1" });
++	const result = evaluateProtocol(state);
++	assert.equal(result.complete, false);
++	assert.deepEqual(result.incompleteReasons, ["unbalanced_agent_cycles", "unbalanced_turns", "open_tool_calls"]);
++	assert.equal(result.lastEventType, "tool_execution_start");
++});
++
++test("provider evidence requires the last retry to have failed", () => {
++	const failed = createProtocolState();
++	recordProtocolEvent(failed, { type: "session", version: 3 });
++	recordProtocolEvent(failed, { type: "agent_start" });
++	recordProtocolEvent(failed, { type: "auto_retry_start", attempt: 3, maxAttempts: 3, errorMessage: "400 Provider error 400: MissingSessionID" });
++	recordProtocolEvent(failed, { type: "auto_retry_end", attempt: 3, success: false, finalError: "400 Provider error 400: MissingSessionID" });
++	const evidence = providerFailureEvidence(evaluateProtocol(failed));
++	assert.equal(evidence.reason, "provider_error");
++	assert.equal(evidence.maxAttempts, 3);
++	assert.match(evidence.detail, /MissingSessionID/);
++
++	// A recovered retry must NOT be reported as a provider failure.
++	const recovered = createProtocolState();
++	recordProtocolEvent(recovered, { type: "session", version: 3 });
++	recordProtocolEvent(recovered, { type: "auto_retry_start", attempt: 1, maxAttempts: 3, errorMessage: "503 unavailable" });
++	recordProtocolEvent(recovered, { type: "auto_retry_end", attempt: 1, success: false, finalError: "503 unavailable" });
++	recordProtocolEvent(recovered, { type: "auto_retry_start", attempt: 2, maxAttempts: 3 });
++	recordProtocolEvent(recovered, { type: "auto_retry_end", attempt: 2, success: true });
++	recordProtocolEvent(recovered, { type: "agent_start" });
++	recordProtocolEvent(recovered, { type: "agent_end" });
++	const recoveredResult = evaluateProtocol(recovered);
++	assert.equal(recoveredResult.autoRetryFailureCount, 1);
++	assert.equal(providerFailureEvidence(recoveredResult), null);
++});
++
++test("provider failure is attributed to the provider, not the worker", () => {
++	const classification = classifyChildExit({
++		exitCode: 0,
++		protocolComplete: true,
++		providerFailure: { reason: "provider_error", detail: "400 MissingSessionID" },
++	});
++	// Kind stays "failed" so the non-restartable contract is preserved.
++	assert.equal(classification.kind, "failed");
++	assert.equal(classification.reason, "provider_error");
++	assert.equal(classification.failureClass, "provider");
++	assert.equal(classification.failureOwner, "provider");
++	assert.equal(classification.terminalStatus, STATUS.FAILED);
++});
++
++test("token budget and stall conditions have their own owners", () => {
++	const budget = classifyChildExit({ exitCode: null, timedOut: false, watchdogCondition: FAILURE_KIND.TOKEN_BUDGET });
++	assert.equal(budget.failureClass, "budget");
++	assert.equal(budget.failureOwner, "delegate_skill");
++	const stall = classifyChildExit({ exitCode: null, timedOut: false, watchdogCondition: FAILURE_KIND.STALL_NO_CHANGE });
++	assert.equal(stall.failureClass, "no_progress");
++	assert.equal(stall.failureOwner, "prime_agent");
++});
++
++test("usage extraction and accumulation sum turn tokens", () => {
++	assert.equal(extractUsageTokens({ type: "turn_end" }), null);
++	assert.deepEqual(extractUsageTokens({ message: { usage: { input: 12043, output: 7769, cacheRead: 1, cacheWrite: 2, totalTokens: 19815, cost: 0.5 } } }), {
++		input: 12043, output: 7769, cacheRead: 1, cacheWrite: 2, totalTokens: 19815, cost: 0.5,
++	});
++	// totalTokens wins when present; otherwise the parts are summed.
++	assert.equal(extractUsageTokens({ usage: { input: 3, output: 4 } }).totalTokens, 7);
++	assert.deepEqual(accumulateUsage({ input: 1, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: 2, cost: null }, { input: 2, output: 3, cacheRead: 0, cacheWrite: 0, totalTokens: 5, cost: null }).totalTokens, 7);
++
++	const health = recordUsage(recordUsage(createHealth({}), { totalTokens: 100, input: 60, output: 40 }), { totalTokens: 7, input: 3, output: 4 });
++	assert.equal(health.totalTokens, 107);
++	assert.equal(health.attemptTokens, 107);
++	assert.equal(health.lastTurnTokens, 7);
++	assert.equal(health.totalTokenInput, 63);
++});
++
++test("stall tracking counts tool calls with no new work and resets on change", () => {
++	assert.deepEqual(stepStallTracking({ stall: 0, limit: 3, toolCall: true }), { stall: 1, stop: false, reason: "growing" });
++	assert.deepEqual(stepStallTracking({ stall: 2, limit: 3, toolCall: true }), { stall: 3, stop: true, reason: "limit_reached" });
++	assert.deepEqual(stepStallTracking({ stall: 7, limit: 3, changed: true }), { stall: 0, stop: false, reason: "reset" });
++	// limit 0 disables the watchdog entirely.
++	assert.deepEqual(stepStallTracking({ stall: 99, limit: 0, toolCall: true }), { stall: 0, stop: false, reason: "disabled" });
++});
++
++test("token budget is opt-in and compares cumulatively", () => {
++	assert.equal(tokenBudgetExceeded({ maxTotalTokens: null, totalTokens: 10 ** 9 }), false);
++	assert.equal(tokenBudgetExceeded({ maxTotalTokens: 100, totalTokens: 99 }), false);
++	assert.equal(tokenBudgetExceeded({ maxTotalTokens: 100, totalTokens: 100 }), true);
++});
+diff --git a/tests/test-record-outcome.mjs b/tests/test-record-outcome.mjs
+index 30e0f58..2088660 100644
+--- a/tests/test-record-outcome.mjs
++++ b/tests/test-record-outcome.mjs
+@@ -1,9 +1,22 @@
+ import assert from "node:assert/strict";
+-import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
++import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+ import { tmpdir } from "node:os";
+ import { join } from "node:path";
+ import { spawnSync } from "node:child_process";
+-import { test } from "node:test";
++import { after, test } from "node:test";
++
++// Fixture directories are removed once this file finishes.
++const TEMP_ROOTS = [];
++
++function tempDir(prefix) {
++	const dir = mkdtempSync(join(tmpdir(), prefix));
++	TEMP_ROOTS.push(dir);
++	return dir;
++}
++
++after(() => {
++	for (const dir of TEMP_ROOTS) rmSync(dir, { recursive: true, force: true });
++});
+ 
+ const script = join(import.meta.dirname, "..", "skill-source", "scripts", "record-outcome.mjs");
+ 
+@@ -12,7 +25,7 @@ function run(args) {
+ }
+ 
+ test("records one validated outcome atomically and rejects duplicates", () => {
+-	const runDir = mkdtempSync(join(tmpdir(), "prime-outcome-"));
++	const runDir = tempDir("prime-outcome-");
+ 	writeFileSync(join(runDir, "run-manifest.json"), JSON.stringify({
+ 		runId: "run-1",
+ 		completed: true,
+@@ -28,7 +41,7 @@ test("records one validated outcome atomically and rejects duplicates", () => {
+ });
+ 
+ test("rejects invalid enums and incomplete manifests", () => {
+-	const runDir = mkdtempSync(join(tmpdir(), "prime-outcome-"));
++	const runDir = tempDir("prime-outcome-");
+ 	writeFileSync(join(runDir, "run-manifest.json"), JSON.stringify({ runId: "run-2" }));
+ 	assert.equal(run(["--run-dir", runDir, "--verdict", "YES", "--prime-value", "HIGH"]).status, 2);
+ 	assert.equal(run(["--run-dir", runDir, "--verdict", "REJECTED", "--prime-value", "NONE"]).status, 2);
