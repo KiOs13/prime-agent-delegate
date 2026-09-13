@@ -1,10 +1,23 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, writeFileSync } from "node:fs";
-import { mkdtempSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import test from "node:test";
+import test, { after } from "node:test";
+
+// Fixture directories are removed once this file finishes.
+const TEMP_ROOTS = [];
+
+function tempRoot(parent, prefix = "prime-cleanup-") {
+	mkdirSync(parent, { recursive: true });
+	const dir = mkdtempSync(join(parent, prefix));
+	TEMP_ROOTS.push(dir);
+	return dir;
+}
+
+after(() => {
+	for (const dir of TEMP_ROOTS) rmSync(dir, { recursive: true, force: true });
+});
 
 const SCRIPT = new URL("../skill-source/scripts/cleanup-worktrees.mjs", import.meta.url).pathname;
 
@@ -53,7 +66,7 @@ function runCleanup(root, args = []) {
 }
 
 test("dry-run lists candidates without deleting", () => {
-	const root = mkdtempSync(join(tmpdir(), "prime-cleanup-"));
+	const root = tempRoot(tmpdir());
 	const { worktreePath } = createWorktree(root, "proj-a", "task-old");
 	const result = runCleanup(root);
 	assert.equal(result.status, 0, result.stderr);
@@ -64,7 +77,7 @@ test("dry-run lists candidates without deleting", () => {
 });
 
 test("apply removes old clean worktree and prunes registration", () => {
-	const root = mkdtempSync(join(tmpdir(), "prime-cleanup-"));
+	const root = tempRoot(tmpdir());
 	const { repo, worktreePath } = createWorktree(root, "proj-a", "task-old");
 	const result = runCleanup(root, ["--apply"]);
 	assert.equal(result.status, 0, result.stderr);
@@ -75,7 +88,7 @@ test("apply removes old clean worktree and prunes registration", () => {
 });
 
 test("unmarked, young, dirty, and invalid markers are skipped", () => {
-	const root = mkdtempSync(join(tmpdir(), "prime-cleanup-"));
+	const root = tempRoot(tmpdir());
 	const noMarker = createWorktree(root, "proj-a", "no-marker", { markerAgeHours: null });
 	const young = createWorktree(root, "proj-a", "young", { markerAgeHours: 5 });
 	const dirty = createWorktree(root, "proj-a", "dirty", { markerAgeHours: 200, dirty: true });
@@ -95,7 +108,7 @@ test("unmarked, young, dirty, and invalid markers are skipped", () => {
 });
 
 test("min-age-hours overrides the default and project filters scope", () => {
-	const root = mkdtempSync(join(tmpdir(), "prime-cleanup-"));
+	const root = tempRoot(tmpdir());
 	const fresh = createWorktree(root, "proj-a", "recent", { markerAgeHours: 2 });
 	const other = createWorktree(root, "proj-b", "old-enough", { markerAgeHours: 2 });
 	const filtered = runCleanup(root, ["--min-age-hours", "1", "--project", "proj-a"]);
@@ -111,7 +124,7 @@ test("min-age-hours overrides the default and project filters scope", () => {
 });
 
 test("delete-branches removes merged branch and warns on refusal", () => {
-	const root = mkdtempSync(join(tmpdir(), "prime-cleanup-"));
+	const root = tempRoot(tmpdir());
 	const { repo } = createWorktree(root, "proj-a", "branched");
 	const result = runCleanup(root, ["--apply", "--delete-branches"]);
 	assert.equal(result.status, 0, result.stderr);

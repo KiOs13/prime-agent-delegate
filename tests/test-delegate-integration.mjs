@@ -1,18 +1,32 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { spawn, spawnSync } from "node:child_process";
-import { test } from "node:test";
+import { after, test } from "node:test";
 import { fileURLToPath } from "node:url";
+
+// Every fixture directory is registered here and removed once this file finishes,
+// so repeated suite runs do not accumulate directories in the temp root.
+const TEMP_ROOTS = [];
+
+function tempDir(prefix) {
+	const dir = mkdtempSync(join(tmpdir(), prefix));
+	TEMP_ROOTS.push(dir);
+	return dir;
+}
+
+after(() => {
+	for (const dir of TEMP_ROOTS) rmSync(dir, { recursive: true, force: true });
+});
 
 const SCRIPT_DIR = dirname(fileURLToPath(import.meta.url));
 const DELEGATE = join(SCRIPT_DIR, "..", "skill-source", "scripts", "delegate.mjs");
 const FAKE_PRIME = join(SCRIPT_DIR, "fake-prime-agent.mjs");
 
 function createRepo({ ignored = true } = {}) {
-	const cwd = mkdtempSync(join(tmpdir(), "prime-delegate-int-"));
+	const cwd = tempDir("prime-delegate-int-");
 	const env = { ...process.env, GIT_DIR: undefined, GIT_WORK_TREE: undefined };
 	const git = (args) => spawnSync("git", args, { cwd, env, encoding: "utf8" });
 	assert.equal(git(["init", "-q"]).status, 0);
@@ -25,7 +39,7 @@ function createRepo({ ignored = true } = {}) {
 }
 
 function runDelegate({ cwd, prompt, outDir, scenario = "normal", args = [], env = {} }) {
-	const promptFile = join(mkdtempSync(join(tmpdir(), "prime-delegate-task-")), "task.md");
+	const promptFile = join(tempDir("prime-delegate-task-"), "task.md");
 	writeFileSync(promptFile, prompt, "utf8");
 	return spawnSync(process.execPath, [
 		DELEGATE,
@@ -146,7 +160,7 @@ test("final autonomous gate writes are included in final change allowlist", () =
 test("final autonomous gate reaps descendants after a successful shell exit", () => {
 	const cwd = createRepo();
 	const outDir = join(cwd, ".prime-delegate", "gate");
-	const pidFile = join(mkdtempSync(join(tmpdir(), "prime-gate-pid-")), "descendant.pid");
+	const pidFile = join(tempDir("prime-gate-pid-"), "descendant.pid");
 	const result = runDelegate({ cwd, outDir, prompt: "gate fixture", args: [
 		"--autonomous", "--require-change", "--autonomous-gate", `sleep 60 & echo $! > '${pidFile}'; exit 0`,
 	] });
@@ -188,7 +202,7 @@ test("final autonomous gate cannot supply a missing worker change", () => {
 for (const stop of ["timeout", "SIGTERM"]) test(`final autonomous gate ${stop} terminates descendants`, async () => {
 	const cwd = createRepo();
 	const outDir = join(cwd, ".prime-delegate", "gate");
-	const fixture = mkdtempSync(join(tmpdir(), "prime-gate-stop-"));
+	const fixture = tempDir("prime-gate-stop-");
 	const promptFile = join(fixture, "task.md");
 	const pidFile = join(fixture, "descendant.pid");
 	writeFileSync(promptFile, "gate fixture");
@@ -227,7 +241,7 @@ for (const stop of ["timeout", "SIGTERM"]) test(`final autonomous gate ${stop} t
 test("LF linked worktrees preserve clean, dirty, and read-only gates", () => {
 	const repo = createRepo();
 	for (const mode of ["allowed", "dirty", "read-only"]) {
-		const cwd = join(mkdtempSync(join(tmpdir(), "prime-delegate-linked-")), "worktree");
+		const cwd = join(tempDir("prime-delegate-linked-"), "worktree");
 		const created = spawnSync("git", [
 			"-c", "core.autocrlf=false", "-c", "core.eol=lf",
 			"worktree", "add", "--detach", cwd, "HEAD",
@@ -703,7 +717,7 @@ test("--stall-tool-calls stops a worker that stops making new changes", () => {
 test("an interrupted run keeps its unfinished worktree changes", async () => {
 	const cwd = createRepo();
 	const outDir = join(cwd, ".prime-delegate", "runs", "interrupted-with-changes");
-	const promptFile = join(mkdtempSync(join(tmpdir(), "prime-delegate-task-")), "task.md");
+	const promptFile = join(tempDir("prime-delegate-task-"), "task.md");
 	writeFileSync(promptFile, "change then hang", "utf8");
 	const child = spawn(process.execPath, [
 		DELEGATE,
@@ -1047,7 +1061,7 @@ test("Git ignore is fail-closed while an external out-dir remains valid", () => 
 	assert.equal(blocked.status, 2);
 	assert.equal(existsSync(internal), false);
 
-	const external = mkdtempSync(join(tmpdir(), "prime-delegate-out-"));
+	const external = tempDir("prime-delegate-out-");
 	const allowed = runDelegate({ cwd, outDir: external, prompt: "external output" });
 	assert.equal(allowed.status, 0, allowed.stderr);
 	assert.equal(existsSync(join(external, "run-manifest.json")), true);
@@ -1108,7 +1122,7 @@ test("production ignores a fake executable unless test mode is enabled", () => {
 test("staged context is sealed with manifest and referenced by worker rules", () => {
 	const cwd = createRepo();
 	const outDir = join(cwd, ".prime-delegate", "runs", "staged-context");
-	const contextDir = join(mkdtempSync(join(tmpdir(), "prime-delegate-ctx-")), "src");
+	const contextDir = join(tempDir("prime-delegate-ctx-"), "src");
 	mkdirSync(contextDir, { recursive: true });
 	const specSource = join(contextDir, "spec.md");
 	writeFileSync(specSource, Array.from({ length: 120 }, (_, i) => `line ${i + 1}`).join("\n"), "utf8");
@@ -1163,13 +1177,13 @@ test("staged context is sealed with manifest and referenced by worker rules", ()
 test("staged context is opt-out via --no-staged-context and fails closed on missing sources", () => {
 	const cwd = createRepo();
 	const outDir = join(cwd, ".prime-delegate", "runs", "staged-optout");
-	const missing = join(mkdtempSync(join(tmpdir(), "prime-delegate-ctx-")), "absent.md");
+	const missing = join(tempDir("prime-delegate-ctx-"), "absent.md");
 	const result = runDelegate({ cwd, outDir, prompt: "opt", args: ["--stage-context", missing] });
 	assert.equal(result.status, 2);
 	assert.match(result.stderr, /--stage-context/);
 
 	const optOutDir = join(cwd, ".prime-delegate", "runs", "staged-optout-run");
-	const existing = join(mkdtempSync(join(tmpdir(), "prime-delegate-ctx-")), "note.md");
+	const existing = join(tempDir("prime-delegate-ctx-"), "note.md");
 	writeFileSync(existing, "context body", "utf8");
 	const ok = runDelegate({ cwd, outDir: optOutDir, prompt: "opt out", args: ["--stage-context", existing, "--no-staged-context"] });
 	assert.equal(ok.status, 0, ok.stderr);
@@ -1225,7 +1239,7 @@ test("inline threshold boundary and integrity manifest", () => {
 test("SIGINT finalizes the run as interrupted with full artifacts", async () => {
 	const cwd = createRepo();
 	const outDir = join(cwd, ".prime-delegate", "runs", "sigint-interrupted");
-	const promptFile = join(mkdtempSync(join(tmpdir(), "prime-delegate-task-")), "task.md");
+	const promptFile = join(tempDir("prime-delegate-task-"), "task.md");
 	writeFileSync(promptFile, "hang without changes", "utf8");
 	const child = spawn(process.execPath, [
 		DELEGATE,
@@ -1276,8 +1290,8 @@ test("SIGINT finalizes the run as interrupted with full artifacts", async () => 
 test("SIGINT terminates the complete WSL worker process group", async () => {
 	const cwd = createRepo();
 	const outDir = join(cwd, ".prime-delegate", "runs", "sigint-process-group");
-	const promptFile = join(mkdtempSync(join(tmpdir(), "prime-delegate-task-")), "task.md");
-	const descendantPidFile = join(mkdtempSync(join(tmpdir(), "prime-delegate-pid-")), "descendant.pid");
+	const promptFile = join(tempDir("prime-delegate-task-"), "task.md");
+	const descendantPidFile = join(tempDir("prime-delegate-pid-"), "descendant.pid");
 	writeFileSync(promptFile, "hang with descendant", "utf8");
 	const child = spawn(process.execPath, [
 		DELEGATE,

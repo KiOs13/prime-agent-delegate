@@ -1,9 +1,22 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { spawnSync } from "node:child_process";
-import { test } from "node:test";
+import { after, test } from "node:test";
+
+// Fixture directories are removed once this file finishes.
+const TEMP_ROOTS = [];
+
+function tempDir(prefix) {
+	const dir = mkdtempSync(join(tmpdir(), prefix));
+	TEMP_ROOTS.push(dir);
+	return dir;
+}
+
+after(() => {
+	for (const dir of TEMP_ROOTS) rmSync(dir, { recursive: true, force: true });
+});
 
 const script = join(import.meta.dirname, "..", "skill-source", "scripts", "record-outcome.mjs");
 
@@ -12,7 +25,7 @@ function run(args) {
 }
 
 test("records one validated outcome atomically and rejects duplicates", () => {
-	const runDir = mkdtempSync(join(tmpdir(), "prime-outcome-"));
+	const runDir = tempDir("prime-outcome-");
 	writeFileSync(join(runDir, "run-manifest.json"), JSON.stringify({
 		runId: "run-1",
 		completed: true,
@@ -28,7 +41,7 @@ test("records one validated outcome atomically and rejects duplicates", () => {
 });
 
 test("rejects invalid enums and incomplete manifests", () => {
-	const runDir = mkdtempSync(join(tmpdir(), "prime-outcome-"));
+	const runDir = tempDir("prime-outcome-");
 	writeFileSync(join(runDir, "run-manifest.json"), JSON.stringify({ runId: "run-2" }));
 	assert.equal(run(["--run-dir", runDir, "--verdict", "YES", "--prime-value", "HIGH"]).status, 2);
 	assert.equal(run(["--run-dir", runDir, "--verdict", "REJECTED", "--prime-value", "NONE"]).status, 2);
