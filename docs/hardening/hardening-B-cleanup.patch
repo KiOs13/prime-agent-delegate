@@ -1,0 +1,953 @@
+diff --git a/.gitattributes b/.gitattributes
+new file mode 100644
+index 0000000..6313b56
+--- /dev/null
++++ b/.gitattributes
+@@ -0,0 +1 @@
++* text=auto eol=lf
+diff --git a/package.json b/package.json
+new file mode 100644
+index 0000000..813616a
+--- /dev/null
++++ b/package.json
+@@ -0,0 +1,7 @@
++{
++  "name": "prime-agent-delegate",
++  "private": true,
++  "version": "2.0.0",
++  "type": "module",
++  "scripts": { "test": "node --test tests/*.mjs" }
++}
+diff --git a/skill-source/scripts/cleanup-worktrees.mjs b/skill-source/scripts/cleanup-worktrees.mjs
+index 2ac5b83..08995f7 100644
+--- a/skill-source/scripts/cleanup-worktrees.mjs
++++ b/skill-source/scripts/cleanup-worktrees.mjs
+@@ -1,15 +1,15 @@
+ #!/usr/bin/env node
+ 
+ import { spawnSync } from "node:child_process";
+-import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
++import { existsSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+ import { join, resolve } from "node:path";
+ 
+-const WORKTREES_ROOT = process.env.PRIME_DELEGATE_WORKTREES_ROOT
+-	? resolve(process.env.PRIME_DELEGATE_WORKTREES_ROOT)
+-	: "C:\\Project-Prime\\worktrees";
++const RAW_WORKTREES_ROOT = process.env.PRIME_DELEGATE_WORKTREES_ROOT ?? "C:\\Project-Prime\\worktrees";
+ const DEFAULT_MIN_AGE_HOURS = 168;
+ const MARKER_NAME = ".prime-task-complete.json";
+ const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
++const WINDOWS_DRIVE_PATTERN = /^[A-Za-z]:[\\/]/;
++const WINDOWS_GIT_OVERRIDE_ENV = "PRIME_DELEGATE_ASSUME_WINDOWS_GIT";
+ 
+ function fail(message) {
+ 	process.stderr.write(`${message}\n`);
+@@ -17,12 +17,14 @@ function fail(message) {
+ }
+ 
+ function parseArgs(argv) {
+-	const options = { apply: false, deleteBranches: false, minAgeHours: DEFAULT_MIN_AGE_HOURS, project: null };
++	const options = { apply: false, deleteBranches: false, force: false, prune: false, minAgeHours: DEFAULT_MIN_AGE_HOURS, project: null };
+ 	const valueArgs = new Set(["--project", "--min-age-hours"]);
+ 	for (let index = 0; index < argv.length; index++) {
+ 		const arg = argv[index];
+ 		if (arg === "--apply") options.apply = true;
+ 		else if (arg === "--delete-branches") options.deleteBranches = true;
++		else if (arg === "--force") options.force = true;
++		else if (arg === "--prune") options.prune = true;
+ 		else if (valueArgs.has(arg)) {
+ 			const value = argv[++index];
+ 			if (!value) fail(`Missing value for ${arg}`);
+@@ -38,10 +40,75 @@ function git(args, cwd) {
+ 	return spawnSync("git", cwd ? ["-C", cwd, ...args] : args, { encoding: "utf8", windowsHide: true });
+ }
+ 
++// Deleting a worktree recorded by Git for Windows is only safe from a Windows git.
++// A Linux/WSL git cannot resolve the Windows gitdir values in those admin files.
++function isWindowsGit() {
++	if (process.env[WINDOWS_GIT_OVERRIDE_ENV] === "1") return true;
++	if (process.platform !== "win32") return false;
++	const version = git(["--version"]);
++	return version.status === 0 && /windows/i.test(version.stdout || "");
++}
++
+ function normalizePath(value) {
+ 	return value.replaceAll("\\", "/").replace(/\/+$/, "").toLowerCase();
+ }
+ 
++// Translate a Windows drive path to its WSL mount, e.g. C:/a/b -> /mnt/c/a/b.
++// Returns null when the value is not a Windows drive path or the mount is absent.
++function translateWindowsPath(value) {
++	if (typeof value !== "string") return null;
++	const candidate = value.trim().replaceAll("\\", "/");
++	if (!WINDOWS_DRIVE_PATTERN.test(candidate)) return null;
++	const drive = candidate[0].toLowerCase();
++	const rest = candidate.slice(2).replace(/\/+/g, "/");
++	const mountRoot = `/mnt/${drive}`;
++	if (!existsSync(mountRoot)) return null;
++	return `${mountRoot}${rest}`;
++}
++
++// Resolve the main repo and worktree admin dir recorded in a worktree `.git` file.
++// `crossHost` marks entries created by a Windows git, whose stored paths a Linux
++// git cannot address directly.
++function resolveGitFile(worktreePath, root) {
++	const unresolved = { mainRepo: null, gitDir: null, rawGitDir: null, crossHost: false, reason: "not_a_worktree" };
++	let content;
++	try {
++		content = readFileSync(join(worktreePath, ".git"), "utf8").trim();
++	} catch {
++		return unresolved;
++	}
++	const match = content.match(/^gitdir:\s*(.+)$/m);
++	if (!match) return unresolved;
++	const rawGitDir = match[1].trim().replace(/[\\/]+$/, "");
++	const crossHost = WINDOWS_DRIVE_PATTERN.test(rawGitDir);
++	const layout = rawGitDir.match(/^(.*)[\\/]\.git[\\/]worktrees[\\/][^\\/]+$/);
++	if (!layout) return { ...unresolved, rawGitDir, crossHost };
++	const mainRepoRaw = layout[1];
++	const normalizedRoot = normalizePath(root);
++	const normalizedRepo = normalizePath(mainRepoRaw);
++	if (normalizedRepo === normalizedRoot || normalizedRepo.startsWith(`${normalizedRoot}/`)) return { mainRepo: null, gitDir: null, rawGitDir, crossHost, reason: "not_a_worktree" };
++	const resolveExisting = (value) => {
++		if (existsSync(value)) return value;
++		const translated = translateWindowsPath(value);
++		return translated && existsSync(translated) ? translated : null;
++	};
++	const mainRepo = resolveExisting(mainRepoRaw);
++	const gitDir = resolveExisting(rawGitDir);
++	if (!mainRepo && !gitDir) {
++		if (crossHost) return { mainRepo: null, gitDir: null, rawGitDir, crossHost, reason: "gitdir_unresolvable", detail: `gitdir=${rawGitDir}` };
++		return { mainRepo: null, gitDir: null, rawGitDir, crossHost, reason: "not_a_worktree" };
++	}
++	if (!mainRepo) return { mainRepo: null, gitDir, rawGitDir, crossHost, reason: "main_repo_missing", detail: `gitdir=${rawGitDir}` };
++	return { mainRepo, gitDir, rawGitDir, crossHost, reason: null };
++}
++
++// Prefer the explicit admin dir when known: a worktree whose `.git` file holds a
++// Windows path cannot be addressed by `git -C <worktree>`.
++function worktreeGit(entry, args) {
++	if (entry.gitDir) return git(["--git-dir", entry.gitDir, "--work-tree", entry.path, ...args]);
++	return git(args, entry.path);
++}
++
+ function listWorktrees(root, projectFilter) {
+ 	if (!existsSync(root)) return [];
+ 	const results = [];
+@@ -53,32 +120,14 @@ function listWorktrees(root, projectFilter) {
+ 			if (!entry.isDirectory()) continue;
+ 			const worktreePath = join(projectPath, entry.name);
+ 			if (!existsSync(join(worktreePath, ".git"))) continue;
+-			results.push({ project: project.name, slug: entry.name, path: worktreePath });
++			results.push({ project: project.name, slug: entry.name, path: worktreePath, ...resolveGitFile(worktreePath, root) });
+ 		}
+ 	}
+ 	return results;
+ }
+ 
+-function mainRepoFor(worktreePath, root) {
+-	let content;
+-	try {
+-		content = readFileSync(join(worktreePath, ".git"), "utf8").trim();
+-	} catch {
+-		return null;
+-	}
+-	const match = content.match(/^gitdir:\s*(.+)$/);
+-	if (!match) return null;
+-	const repoMatch = match[1].trim().match(/^(.*)[\\/]\.git[\\/]worktrees[\\/][^\\/]+$/);
+-	if (!repoMatch) return null;
+-	const mainRepo = repoMatch[1];
+-	const normalizedRoot = normalizePath(root);
+-	const normalizedRepo = normalizePath(mainRepo);
+-	if (normalizedRepo === normalizedRoot || normalizedRepo.startsWith(`${normalizedRoot}/`)) return null;
+-	return existsSync(mainRepo) ? mainRepo : null;
+-}
+-
+ function evaluate(entry, minAgeHours, now) {
+-	const skip = (reason, detail) => ({ ...entry, candidate: false, reason, detail, marker: null, ageHours: null, mainRepo: null });
++	const skip = (reason, detail) => ({ ...entry, candidate: false, reason, detail: detail ?? null, marker: null, ageHours: null, mainRepo: null, gitDir: null });
+ 	const markerPath = join(entry.path, MARKER_NAME);
+ 	if (!existsSync(markerPath)) return skip("no_marker");
+ 	let marker;
+@@ -92,23 +141,40 @@ function evaluate(entry, minAgeHours, now) {
+ 	if (!Number.isFinite(finishedAt)) return skip("invalid_marker");
+ 	const ageHours = (now - finishedAt) / 3.6e6;
+ 	if (ageHours < minAgeHours) return skip("too_young", `${ageHours.toFixed(1)}h`);
+-	const status = git(["status", "--porcelain"], entry.path);
+-	if (status.status !== 0) return skip("git_status_failed", (status.stderr || status.stdout || "").trim().slice(0, 200));
++	if (!entry.gitDir && entry.reason) return skip(entry.reason, entry.detail);
++	const status = worktreeGit({ ...entry, gitDir: entry.gitDir }, ["status", "--porcelain"]);
++	if (status.status !== 0) {
++		const statusText = (status.stderr || status.stdout || "").trim();
++		const fatal = statusText.split(/\r?\n/).find((line) => line.toLowerCase().startsWith("fatal:")) ?? statusText;
++		if (/not a git repository/i.test(fatal)) return skip("gitdir_unresolvable", `gitdir=${entry.rawGitDir ?? "unknown"}`);
++		return skip("git_status_failed", fatal.slice(0, 200));
++	}
+ 	const dirtyLines = status.stdout
+ 		.split(/\r?\n/)
+ 		.map((line) => line.trim())
+ 		.filter(Boolean)
+ 		.filter((line) => line !== `?? ${MARKER_NAME}`);
+ 	if (dirtyLines.length > 0) return skip("dirty", dirtyLines.slice(0, 5).join("; "));
+-	const mainRepo = mainRepoFor(entry.path, WORKTREES_ROOT);
+-	if (!mainRepo) return skip("not_a_worktree");
+-	return { ...entry, candidate: true, reason: "CANDIDATE", detail: null, marker, ageHours, mainRepo };
++	if (!entry.mainRepo) return skip("main_repo_missing", entry.detail);
++	return { ...entry, candidate: true, reason: "CANDIDATE", detail: null, marker, ageHours };
+ }
+ 
+-function removeWorktree(entry, deleteBranches) {
++function resolveBranch(entry) {
++	const result = worktreeGit(entry, ["rev-parse", "--abbrev-ref", "HEAD"]);
++	return result.status === 0 ? result.stdout.trim() : null;
++}
++
++function restoreMarker(markerPath, content) {
++	try {
++		writeFileSync(markerPath, content);
++	} catch {
++		// best effort restore
++	}
++}
++
++function removeWorktree(entry, deleteBranches, prune) {
+ 	const markerPath = join(entry.path, MARKER_NAME);
+-	const branchResult = git(["rev-parse", "--abbrev-ref", "HEAD"], entry.path);
+-	const branch = branchResult.status === 0 ? branchResult.stdout.trim() : null;
++	const branch = resolveBranch(entry);
+ 	let markerContent = null;
+ 	try {
+ 		markerContent = readFileSync(markerPath, "utf8");
+@@ -117,21 +183,35 @@ function removeWorktree(entry, deleteBranches) {
+ 		rmSync(markerPath);
+ 	} catch {}
+ 	const remove = git(["-C", entry.mainRepo, "worktree", "remove", entry.path]);
+-	if (remove.status !== 0) {
+-		if (markerContent !== null) {
+-			try {
+-				writeFileSync(markerPath, markerContent);
+-			} catch {}
++	let registrationLeft = remove.status !== 0;
++	if (registrationLeft) {
++		// A Linux git rejects removing a worktree recorded by Git for Windows
++		// ("not a .git file"). The candidate already passed the clean-status
++		// check, so deleting just the directory is safe; the admin dir is left
++		// for an explicit `--prune`, because prune from Linux/WSL is destructive
++		// for other entries in the same repo.
++		if (!entry.gitDir || !existsSync(entry.gitDir)) {
++			if (markerContent !== null) restoreMarker(markerPath, markerContent);
++			return { ok: false, branch, branchWarning: null, registrationLeft: false, reason: (remove.stderr || remove.stdout || "").trim().slice(0, 200) };
++		}
++		try {
++			rmSync(entry.path, { recursive: true, force: true });
++		} catch (error) {
++			if (markerContent !== null) restoreMarker(markerPath, markerContent);
++			return { ok: false, branch, branchWarning: null, registrationLeft: false, reason: `worktree_remove_failed: ${error.message}`.slice(0, 200) };
+ 		}
+-		return { ok: false, branch, branchWarning: null, reason: (remove.stderr || remove.stdout || "").trim().slice(0, 200) };
+ 	}
+ 	let branchWarning = null;
+ 	if (deleteBranches && branch && branch !== "HEAD") {
+ 		const deletion = git(["branch", "-d", branch], entry.mainRepo);
+ 		if (deletion.status !== 0) branchWarning = "branch_not_merged";
+ 	}
+-	git(["worktree", "prune"], entry.mainRepo);
+-	return { ok: true, branch, branchWarning, reason: null };
++	// Opt-in only: from Linux/WSL `git worktree prune` deletes admin dirs for
++	// entries whose stored Windows gitdir cannot be stat'ed, which unregisters
++	// live worktrees, so it must never run implicitly.
++	if (prune && registrationLeft) git(["worktree", "prune"], entry.mainRepo);
++	if (registrationLeft && entry.gitDir && !existsSync(entry.gitDir)) registrationLeft = false;
++	return { ok: true, branch, branchWarning, registrationLeft, reason: null };
+ }
+ 
+ function formatAge(ageHours) {
+@@ -141,47 +221,54 @@ function formatAge(ageHours) {
+ }
+ 
+ const options = parseArgs(process.argv.slice(2));
+-const entries = listWorktrees(WORKTREES_ROOT, options.project).map((entry) => evaluate(entry, options.minAgeHours, Date.now()));
+-
+-const width = { project: 8, slug: 8, age: 4, status: 9, reason: 6, detail: 6 };
+-for (const entry of entries) {
+-	width.project = Math.max(width.project, entry.project.length);
+-	width.slug = Math.max(width.slug, entry.slug.length);
+-	width.status = Math.max(width.status, (entry.marker?.status ?? "-").length);
+-	width.reason = Math.max(width.reason, entry.reason.length);
+-	width.detail = Math.max(width.detail, (entry.detail ?? "").length);
+-}
+-const header = ["project", "slug", "age", "status", "reason", "detail"]
+-	.map((name, index) => [width.project, width.slug, width.age, width.status, width.reason, width.detail][index] ? name.padEnd([width.project, width.slug, width.age, width.status, width.reason, width.detail][index]) : name)
+-	.join("  ");
+-process.stdout.write(`${header}\n`);
+-for (const entry of entries) {
+-	const cells = [
+-		entry.project.padEnd(width.project),
+-		entry.slug.padEnd(width.slug),
+-		formatAge(entry.ageHours).padEnd(width.age),
+-		(entry.marker?.status ?? "-").padEnd(width.status),
+-		entry.reason.padEnd(width.reason),
+-		(entry.detail ?? "").padEnd(width.detail),
+-	];
+-	process.stdout.write(`${cells.join("  ").trimEnd()}\n`);
++const WORKTREES_ROOT = translateWindowsPath(RAW_WORKTREES_ROOT) ?? resolve(RAW_WORKTREES_ROOT);
++
++if (!existsSync(WORKTREES_ROOT)) fail(`Worktrees root does not exist: ${WORKTREES_ROOT}`);
++
++const now = Date.now();
++const entries = listWorktrees(WORKTREES_ROOT, options.project).map((entry) => evaluate(entry, options.minAgeHours, now));
++
++// Deleting a Windows-recorded worktree is only safe with Git for Windows.
++// Refuse --apply from a Linux/WSL git unless the operator forces it.
++if (options.apply && !isWindowsGit() && !options.force) {
++	const crossHost = entries.filter((entry) => entry.candidate && entry.crossHost).length;
++	const detail = crossHost > 0 ? `; ${crossHost} candidate(s) record a Windows gitdir that this git cannot resolve` : "";
++	fail(`Refusing --apply: git is not a Windows git (platform=${process.platform})${detail}. Deleting Windows-recorded worktrees from Linux/WSL is unsafe; pass --force to override.`);
++}
++
++// `git worktree prune` is opt-in, but from Linux/WSL it can delete admin dirs for
++// unrelated entries in the same repo whose stored Windows gitdir cannot be stat'ed.
++if (options.prune && !isWindowsGit() && !options.force) {
++	process.stderr.write(`warning: --prune from a non-Windows git (platform=${process.platform}) can unregister unrelated worktrees; prefer running prune from Git for Windows\n`);
+ }
+ 
++const columnNames = ["project", "slug", "age", "status", "reason", "detail"];
++const rows = entries.map((entry) => [entry.project, entry.slug, formatAge(entry.ageHours), entry.marker?.status ?? "-", entry.reason, entry.detail ?? ""]);
++const widths = columnNames.map((name, index) => Math.max(name.length, ...rows.map((row) => row[index].length)));
++const pad = (value, index) => value.padEnd(widths[index]);
++process.stdout.write(`${columnNames.map(pad).join("  ").trimEnd()}\n`);
++for (const row of rows) process.stdout.write(`${row.map(pad).join("  ").trimEnd()}\n`);
++
+ const candidates = entries.filter((entry) => entry.candidate);
+ const skipped = entries.filter((entry) => !entry.candidate);
+-process.stdout.write(`\n${candidates.length} candidates, ${skipped.length} skipped\n`);
++const unmarked = skipped.filter((entry) => entry.reason === "no_marker").length;
++process.stdout.write(`\n${candidates.length} candidates, ${skipped.length} skipped (${unmarked} unmarked)\n`);
+ 
+ if (!options.apply) {
+ 	process.stdout.write("dry-run: pass --apply to delete\n");
++	if (!options.prune) process.stdout.write("dry-run: worktree prune is skipped unless --prune is passed\n");
+ 	process.exit(0);
+ }
+ 
+ let failures = 0;
+ for (const entry of candidates) {
+-	const result = removeWorktree(entry, options.deleteBranches);
++	const result = removeWorktree(entry, options.deleteBranches, options.prune);
+ 	if (result.ok) {
+-		const warning = result.branchWarning ? ` (${result.branchWarning}: ${result.branch})` : "";
+-		process.stdout.write(`REMOVED ${entry.project}/${entry.slug}${warning}\n`);
++		const warnings = [];
++		if (result.branchWarning) warnings.push(`${result.branchWarning}: ${result.branch}`);
++		if (result.registrationLeft) warnings.push("registration kept; pass --prune to drop it");
++		const suffix = warnings.length > 0 ? ` (${warnings.join("; ")})` : "";
++		process.stdout.write(`REMOVED ${entry.project}/${entry.slug}${suffix}\n`);
+ 	} else {
+ 		failures++;
+ 		process.stdout.write(`REMOVE_FAILED ${entry.project}/${entry.slug}: ${result.reason}\n`);
+diff --git a/skill-source/scripts/reconcile-runs.mjs b/skill-source/scripts/reconcile-runs.mjs
+new file mode 100644
+index 0000000..9f4d59a
+--- /dev/null
++++ b/skill-source/scripts/reconcile-runs.mjs
+@@ -0,0 +1,186 @@
++#!/usr/bin/env node
++
++import { existsSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
++import { basename, join, resolve } from "node:path";
++
++const RAW_RUNS_ROOT = process.env.PRIME_DELEGATE_RUNS_ROOT ?? "C:\\Project-Prime\\runs";
++const DEFAULT_STALENESS_MINUTES = 60;
++const HEALTH_NAME = "health.json";
++const SUMMARY_NAME = "summary.json";
++const MAX_DEPTH = 5;
++const STALE_STATUS = "running";
++const ABANDONED_STATUS = "abandoned";
++const RECONCILED_TERMINAL_REASON = "stale_run_reconciled";
++const RECONCILED_FAILURE_CLASS = "process";
++const RECONCILED_FAILURE_OWNER = "environment";
++
++const WINDOWS_DRIVE_PATTERN = /^[A-Za-z]:[\\/]/;
++
++// Translate a Windows drive path to its WSL mount, e.g. C:/a/b -> /mnt/c/a/b.
++// Returns null when the value is not a Windows drive path or the mount is absent.
++function translateWindowsPath(value) {
++	if (typeof value !== "string") return null;
++	const candidate = value.trim().replaceAll("\\", "/");
++	if (!WINDOWS_DRIVE_PATTERN.test(candidate)) return null;
++	const drive = candidate[0].toLowerCase();
++	const rest = candidate.slice(2).replace(/\/+/g, "/");
++	const mountRoot = `/mnt/${drive}`;
++	if (!existsSync(mountRoot)) return null;
++	return `${mountRoot}${rest}`;
++}
++
++function fail(message) {
++	process.stderr.write(`${message}\n`);
++	process.exit(2);
++}
++
++function parseArgs(argv) {
++	const options = { apply: false, stalenessMinutes: DEFAULT_STALENESS_MINUTES, runsRoot: RAW_RUNS_ROOT };
++	const valueArgs = new Set(["--runs-root", "--staleness-minutes"]);
++	for (let index = 0; index < argv.length; index++) {
++		const arg = argv[index];
++		if (arg === "--apply") options.apply = true;
++		else if (valueArgs.has(arg)) {
++			const value = argv[++index];
++			if (!value) fail(`Missing value for ${arg}`);
++			if (arg === "--runs-root") options.runsRoot = resolve(value);
++			else options.stalenessMinutes = Number(value);
++		} else fail(`Unknown argument: ${arg}`);
++	}
++	if (!Number.isFinite(options.stalenessMinutes) || options.stalenessMinutes < 0) fail("--staleness-minutes must be a number >= 0");
++	return options;
++}
++
++function findRunDirs(root, depth = 0) {
++	if (depth > MAX_DEPTH) return [];
++	const results = [];
++	let entries;
++	try {
++		entries = readdirSync(root, { withFileTypes: true });
++	} catch {
++		return [];
++	}
++	if (entries.some((entry) => entry.isFile() && entry.name === HEALTH_NAME)) {
++		results.push(root);
++		return results;
++	}
++	for (const entry of entries) {
++		if (!entry.isDirectory()) continue;
++		results.push(...findRunDirs(join(root, entry.name), depth + 1));
++	}
++	return results;
++}
++
++// The recorder writes `childPid`; older or hand-written health files may use `pid`.
++function healthPid(health) {
++	for (const key of ["pid", "childPid"]) {
++		const value = health[key];
++		if (typeof value === "number" && Number.isInteger(value) && value > 0) return value;
++	}
++	return null;
++}
++
++function processAlive(pid) {
++	if (pid === null) return false;
++	try {
++		process.kill(pid, 0);
++		return true;
++	} catch {
++		return false;
++	}
++}
++
++function evaluate(runDir, stalenessMinutes, now) {
++	let text;
++	try {
++		text = readFileSync(join(runDir, HEALTH_NAME), "utf8");
++	} catch {
++		return { runDir, kind: "invalid", reason: "invalid_health" };
++	}
++	let health;
++	try {
++		health = JSON.parse(text);
++	} catch {
++		return { runDir, kind: "invalid", reason: "invalid_health" };
++	}
++	if (!health || typeof health !== "object" || Array.isArray(health)) return { runDir, kind: "invalid", reason: "invalid_health" };
++	if (health.status !== STALE_STATUS) return { runDir, kind: "healthy", health, reason: `status_${String(health.status)}` };
++	if (existsSync(join(runDir, SUMMARY_NAME))) return { runDir, kind: "healthy", health, reason: "has_summary" };
++
++	const pid = healthPid(health);
++	const pidAlive = processAlive(pid);
++	const updatedAtMs = Date.parse(String(health.updatedAt ?? ""));
++	const heartbeatAgeMinutes = Number.isFinite(updatedAtMs) ? (now - updatedAtMs) / 6e4 : null;
++	const heartbeatStale = heartbeatAgeMinutes !== null && heartbeatAgeMinutes > stalenessMinutes;
++	if (pidAlive && !heartbeatStale) return { runDir, kind: "healthy", health, reason: "live_pid" };
++
++	const reasons = [];
++	reasons.push(pid === null ? "pid_missing" : pidAlive ? "pid_alive" : "pid_not_alive");
++	if (heartbeatStale) reasons.push("heartbeat_stale");
++	else reasons.push("heartbeat_fresh");
++	return { runDir, kind: "stale", health, reason: reasons.join("+") };
++}
++
++function reconcile(runDir, health, reason, now) {
++	const next = {
++		...health,
++		status: ABANDONED_STATUS,
++		terminalReason: RECONCILED_TERMINAL_REASON,
++		failureClass: RECONCILED_FAILURE_CLASS,
++		failureOwner: RECONCILED_FAILURE_OWNER,
++		reconciledAt: new Date(now).toISOString(),
++		reconciledReason: reason,
++	};
++	const filePath = join(runDir, HEALTH_NAME);
++	const tmpPath = `${filePath}.tmp`;
++	writeFileSync(tmpPath, `${JSON.stringify(next, null, 2)}\n`, "utf8");
++	try {
++		renameSync(tmpPath, filePath);
++	} catch (error) {
++		try {
++			rmSync(tmpPath, { force: true });
++		} catch {
++			// best effort cleanup
++		}
++		throw error;
++	}
++	return next;
++}
++
++const options = parseArgs(process.argv.slice(2));
++// The default root is a Windows path; from WSL it resolves through /mnt/<drive>.
++options.runsRoot = translateWindowsPath(options.runsRoot) ?? options.runsRoot;
++
++if (!existsSync(options.runsRoot)) fail(`Runs root does not exist: ${options.runsRoot}`);
++let rootStat;
++try {
++	rootStat = statSync(options.runsRoot);
++} catch (error) {
++	fail(`Runs root is not readable: ${options.runsRoot} (${error.message})`);
++}
++if (!rootStat.isDirectory()) fail(`Runs root is not a directory: ${options.runsRoot}`);
++
++const now = Date.now();
++const evaluated = findRunDirs(options.runsRoot).map((runDir) => evaluate(runDir, options.stalenessMinutes, now));
++const stale = evaluated.filter((entry) => entry.kind === "stale");
++const invalid = evaluated.filter((entry) => entry.kind === "invalid");
++const healthy = evaluated.filter((entry) => entry.kind === "healthy");
++
++for (const entry of invalid) {
++	process.stdout.write(`INVALID ${basename(entry.runDir)} ${entry.runDir} reason=${entry.reason}\n`);
++}
++
++for (const entry of stale) {
++	const runId = String(entry.health.runId ?? basename(entry.runDir));
++	if (!options.apply) {
++		process.stdout.write(`STALE ${runId} ${entry.runDir} reason=${entry.reason}\n`);
++		continue;
++	}
++	reconcile(entry.runDir, entry.health, entry.reason, now);
++	process.stdout.write(`RECONCILED ${runId} reason=${entry.reason}\n`);
++}
++
++const invalidSuffix = invalid.length > 0 ? ` (${invalid.length} invalid_health)` : "";
++process.stdout.write(`\n${stale.length} stale, ${healthy.length} healthy${invalidSuffix}\n`);
++if (!options.apply) process.stdout.write("dry-run: pass --apply to mark stale runs as abandoned\n");
++process.exit(0);
+diff --git a/tests/test-cleanup-worktrees.mjs b/tests/test-cleanup-worktrees.mjs
+index ee0f49f..eae9fc7 100644
+--- a/tests/test-cleanup-worktrees.mjs
++++ b/tests/test-cleanup-worktrees.mjs
+@@ -1,10 +1,25 @@
+ import assert from "node:assert/strict";
+ import { spawnSync } from "node:child_process";
+-import { existsSync, mkdirSync, writeFileSync } from "node:fs";
++import { existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+ import { mkdtempSync } from "node:fs";
+ import { tmpdir } from "node:os";
+ import { join } from "node:path";
+-import test from "node:test";
++import test, { after } from "node:test";
++
++// Every fixture root is registered here and removed when the file finishes.
++// Without this the suite leaves thousands of directories behind.
++const TEMP_ROOTS = [];
++
++function tempRoot(parent, prefix = "prime-cleanup-") {
++	mkdirSync(parent, { recursive: true });
++	const dir = mkdtempSync(join(parent, prefix));
++	TEMP_ROOTS.push(dir);
++	return dir;
++}
++
++after(() => {
++	for (const dir of TEMP_ROOTS) rmSync(dir, { recursive: true, force: true });
++});
+ 
+ const SCRIPT = new URL("../skill-source/scripts/cleanup-worktrees.mjs", import.meta.url).pathname;
+ 
+@@ -45,15 +60,17 @@ function createWorktree(root, project, slug, { markerAgeHours = 200, dirty = fal
+ 	return { repo, worktreePath };
+ }
+ 
+-function runCleanup(root, args = []) {
+-	return spawnSync(process.execPath, [SCRIPT, ...args], {
+-		encoding: "utf8",
+-		env: { ...process.env, PRIME_DELEGATE_WORKTREES_ROOT: join(root, "worktrees") },
+-	});
++function runCleanup(root, args = [], options = {}) {
++	const env = { ...process.env, PRIME_DELEGATE_WORKTREES_ROOT: options.root ?? join(root, "worktrees") };
++	// The suite runs on Linux/WSL, but the fixtures are POSIX-recorded worktrees
++	// that a Linux git can delete. Emulate a Windows git so --apply is allowed;
++	// the platform guard itself is covered by its own test.
++	if (options.emulateWindowsGit !== false) env.PRIME_DELEGATE_ASSUME_WINDOWS_GIT = "1";
++	return spawnSync(process.execPath, [SCRIPT, ...args], { encoding: "utf8", env });
+ }
+ 
+ test("dry-run lists candidates without deleting", () => {
+-	const root = mkdtempSync(join(tmpdir(), "prime-cleanup-"));
++	const root = tempRoot(tmpdir());
+ 	const { worktreePath } = createWorktree(root, "proj-a", "task-old");
+ 	const result = runCleanup(root);
+ 	assert.equal(result.status, 0, result.stderr);
+@@ -64,7 +81,7 @@ test("dry-run lists candidates without deleting", () => {
+ });
+ 
+ test("apply removes old clean worktree and prunes registration", () => {
+-	const root = mkdtempSync(join(tmpdir(), "prime-cleanup-"));
++	const root = tempRoot(tmpdir());
+ 	const { repo, worktreePath } = createWorktree(root, "proj-a", "task-old");
+ 	const result = runCleanup(root, ["--apply"]);
+ 	assert.equal(result.status, 0, result.stderr);
+@@ -75,7 +92,7 @@ test("apply removes old clean worktree and prunes registration", () => {
+ });
+ 
+ test("unmarked, young, dirty, and invalid markers are skipped", () => {
+-	const root = mkdtempSync(join(tmpdir(), "prime-cleanup-"));
++	const root = tempRoot(tmpdir());
+ 	const noMarker = createWorktree(root, "proj-a", "no-marker", { markerAgeHours: null });
+ 	const young = createWorktree(root, "proj-a", "young", { markerAgeHours: 5 });
+ 	const dirty = createWorktree(root, "proj-a", "dirty", { markerAgeHours: 200, dirty: true });
+@@ -95,7 +112,7 @@ test("unmarked, young, dirty, and invalid markers are skipped", () => {
+ });
+ 
+ test("min-age-hours overrides the default and project filters scope", () => {
+-	const root = mkdtempSync(join(tmpdir(), "prime-cleanup-"));
++	const root = tempRoot(tmpdir());
+ 	const fresh = createWorktree(root, "proj-a", "recent", { markerAgeHours: 2 });
+ 	const other = createWorktree(root, "proj-b", "old-enough", { markerAgeHours: 2 });
+ 	const filtered = runCleanup(root, ["--min-age-hours", "1", "--project", "proj-a"]);
+@@ -111,7 +128,7 @@ test("min-age-hours overrides the default and project filters scope", () => {
+ });
+ 
+ test("delete-branches removes merged branch and warns on refusal", () => {
+-	const root = mkdtempSync(join(tmpdir(), "prime-cleanup-"));
++	const root = tempRoot(tmpdir());
+ 	const { repo } = createWorktree(root, "proj-a", "branched");
+ 	const result = runCleanup(root, ["--apply", "--delete-branches"]);
+ 	assert.equal(result.status, 0, result.stderr);
+@@ -119,3 +136,121 @@ test("delete-branches removes merged branch and warns on refusal", () => {
+ 	const branches = git(["branch", "--list", "codex/prime-agent-branched"], repo).stdout.trim();
+ 	assert.equal(branches, "");
+ });
++
++
++function windowsMount() {
++	// Pick a real, existing Windows drive mount so the translation path is live.
++	for (const letter of ["c", "d", "f", "g", "h"]) {
++		if (existsSync(`/mnt/${letter}`)) return { letter, mount: `/mnt/${letter}` };
++	}
++	return null;
++}
++
++test("missing worktrees root exits 2 and names the resolved root", () => {
++	const root = tempRoot(tmpdir());
++	const resolved = join(root, "missing");
++	const result = runCleanup(root, [], { root: resolved });
++	assert.equal(result.status, 2);
++	assert.match(result.stderr, /Worktrees root does not exist/);
++	assert.match(result.stderr, /missing/);
++	assert.equal(result.stdout, "");
++});
++
++test("windows-style gitdir resolves through the WSL mount", (t) => {
++	const found = windowsMount();
++	if (!found) {
++		t.skip("no Windows drive mount available");
++		return;
++	}
++	const root = tempRoot(join(found.mount, "tmp"));
++	const { repo, worktreePath } = createWorktree(root, "proj-a", "win-gitdir");
++	// Rewrite `.git` with the Windows form of the same location: C:/... -> /mnt/c/...
++	const windowsRepo = `C:${repo.slice(found.mount.length)}`.replace(/^c:/, "C:");
++	writeFileSync(join(worktreePath, ".git"), `gitdir: ${windowsRepo}/.git/worktrees/win-gitdir\n`);
++	const result = runCleanup(root, ["--project", "proj-a"]);
++	assert.equal(result.status, 0, result.stderr);
++	assert.match(result.stdout, /CANDIDATE/);
++	assert.doesNotMatch(result.stdout, /gitdir_unresolvable/);
++	assert.doesNotMatch(result.stdout, /not_a_worktree/);
++});
++
++test("unresolvable windows gitdir is reported separately from not_a_worktree", () => {
++	// Drive Z: is chosen because no /mnt/z mount exists in this environment.
++	const root = tempRoot(tmpdir());
++	const { worktreePath } = createWorktree(root, "proj-a", "no-mount");
++	writeFileSync(join(worktreePath, ".git"), "gitdir: Z:/SomeDrive/proj/.git/worktrees/no-mount\n");
++	const result = runCleanup(root, ["--project", "proj-a"]);
++	assert.equal(result.status, 0, result.stderr);
++	assert.match(result.stdout, /gitdir_unresolvable/);
++	assert.doesNotMatch(result.stdout, /not_a_worktree/);
++	assert.doesNotMatch(result.stdout, /CANDIDATE/);
++	assert.equal(existsSync(worktreePath), true);
++});
++
++test("apply on Linux refuses without --force and applies with the emulation override", () => {
++	const root = tempRoot(tmpdir());
++	const { worktreePath } = createWorktree(root, "proj-a", "guard");
++	const refused = runCleanup(root, ["--apply"], { emulateWindowsGit: false });
++	assert.equal(refused.status, 2);
++	assert.match(refused.stderr, /git is not a Windows git/);
++	assert.match(refused.stderr, /--force/);
++	assert.equal(existsSync(worktreePath), true);
++
++	const dryRun = runCleanup(root, [], { emulateWindowsGit: false });
++	assert.equal(dryRun.status, 0, dryRun.stderr);
++	assert.match(dryRun.stdout, /CANDIDATE/);
++
++	const applied = runCleanup(root, ["--apply"]);
++	assert.equal(applied.status, 0, applied.stderr);
++	assert.match(applied.stdout, /REMOVED proj-a\/guard/);
++	assert.equal(existsSync(worktreePath), false);
++});
++
++test("worktree admin dir survives unless --prune is passed", (t) => {
++	const found = windowsMount();
++	if (!found) {
++		t.skip("no Windows drive mount available");
++		return;
++	}
++	// The prune hazard applies to Windows-recorded entries: the directory is
++	// deleted, but the `.git/worktrees/<slug>` registration is only dropped on an
++	// explicit `--prune`.
++	const root = tempRoot(join(found.mount, "tmp"));
++	const { repo, worktreePath } = createWorktree(root, "proj-a", "keep-admin");
++	const windowsRepo = `C:${repo.slice(found.mount.length)}`.replace(/^c:/, "C:");
++	writeFileSync(join(worktreePath, ".git"), `gitdir: ${windowsRepo}/.git/worktrees/keep-admin\n`);
++	const admin = join(repo, ".git", "worktrees", "keep-admin");
++	assert.equal(existsSync(admin), true);
++
++	const dryRun = runCleanup(root, ["--project", "proj-a"]);
++	assert.equal(dryRun.status, 0, dryRun.stderr);
++	assert.match(dryRun.stdout, /prune is skipped unless --prune/);
++
++	const removed = runCleanup(root, ["--apply", "--project", "proj-a"]);
++	assert.equal(removed.status, 0, removed.stderr);
++	assert.match(removed.stdout, /REMOVED proj-a\/keep-admin/);
++	assert.match(removed.stdout, /registration kept/);
++	assert.equal(existsSync(worktreePath), false);
++	assert.equal(existsSync(admin), true, "admin dir must survive without --prune");
++
++	// With a second fixture, an explicit --prune does drop the registration.
++	const pruned = createWorktree(root, "proj-a", "drop-admin");
++	const prunedWindowsRepo = `C:${pruned.repo.slice(found.mount.length)}`.replace(/^c:/, "C:");
++	writeFileSync(join(pruned.worktreePath, ".git"), `gitdir: ${prunedWindowsRepo}/.git/worktrees/drop-admin\n`);
++	const prunedAdmin = join(pruned.repo, ".git", "worktrees", "drop-admin");
++	const applied = runCleanup(root, ["--apply", "--prune", "--project", "proj-a"]);
++	assert.equal(applied.status, 0, applied.stderr);
++	assert.match(applied.stdout, /REMOVED proj-a\/drop-admin/);
++	assert.doesNotMatch(applied.stdout, /registration kept/);
++	assert.equal(existsSync(prunedAdmin), false, "--prune must drop the registration");
++});
++
++test("summary line reports the unmarked count", () => {
++	const root = tempRoot(tmpdir());
++	createWorktree(root, "proj-a", "no-marker-1", { markerAgeHours: null });
++	createWorktree(root, "proj-a", "no-marker-2", { markerAgeHours: null });
++	createWorktree(root, "proj-a", "old", { markerAgeHours: 200 });
++	const result = runCleanup(root);
++	assert.equal(result.status, 0, result.stderr);
++	assert.match(result.stdout, /1 candidates, 2 skipped \(2 unmarked\)/);
++});
+diff --git a/tests/test-reconcile-runs.mjs b/tests/test-reconcile-runs.mjs
+new file mode 100644
+index 0000000..1573328
+--- /dev/null
++++ b/tests/test-reconcile-runs.mjs
+@@ -0,0 +1,194 @@
++import assert from "node:assert/strict";
++import { spawnSync } from "node:child_process";
++import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
++import { tmpdir } from "node:os";
++import { join } from "node:path";
++import test, { after } from "node:test";
++
++const SCRIPT = new URL("../skill-source/scripts/reconcile-runs.mjs", import.meta.url).pathname;
++
++function runReconcile(root, args = []) {
++	return spawnSync(process.execPath, [SCRIPT, "--runs-root", root, ...args], { encoding: "utf8" });
++}
++
++// Registered so the suite removes its fixtures instead of leaking them.
++const TEMP_ROOTS = [];
++
++after(() => {
++	for (const dir of TEMP_ROOTS) rmSync(dir, { recursive: true, force: true });
++});
++
++function makeRoot() {
++	const dir = mkdtempSync(join(tmpdir(), "prime-reconcile-"));
++	TEMP_ROOTS.push(dir);
++	return dir;
++}
++
++// The recorder writes health.json with childPid; summary.json appears on completion.
++function writeRun(root, name, health, { summary = null, raw = null } = {}) {
++	const runDir = join(root, name);
++	mkdirSync(runDir, { recursive: true });
++	writeFileSync(join(runDir, "health.json"), raw ?? `${JSON.stringify(health, null, 2)}\n`);
++	if (summary !== null) writeFileSync(join(runDir, "summary.json"), `${JSON.stringify(summary, null, 2)}\n`);
++	return runDir;
++}
++
++function readHealth(runDir) {
++	return JSON.parse(readFileSync(join(runDir, "health.json"), "utf8"));
++}
++
++function minutesAgo(minutes) {
++	return new Date(Date.now() - minutes * 60000).toISOString();
++}
++
++const DEAD_PID = 2147483646;
++
++test("dry-run reports a stale run without changing health.json", () => {
++	const root = makeRoot();
++	const runDir = writeRun(root, "proj/stale-task", {
++		runId: "r1",
++		status: "running",
++		childPid: DEAD_PID,
++		updatedAt: minutesAgo(600),
++		project: "demo",
++	});
++	const before = readFileSync(join(runDir, "health.json"), "utf8");
++	const result = runReconcile(root);
++	assert.equal(result.status, 0, result.stderr);
++	assert.match(result.stdout, /STALE r1 /);
++	assert.match(result.stdout, /reason=pid_not_alive\+heartbeat_stale/);
++	assert.match(result.stdout, /1 stale, 0 healthy/);
++	assert.match(result.stdout, /dry-run: pass --apply/);
++	assert.equal(readFileSync(join(runDir, "health.json"), "utf8"), before);
++});
++
++test("apply rewrites health.json to abandoned and keeps other fields", () => {
++	const root = makeRoot();
++	const runDir = writeRun(root, "proj/stale-task", {
++		runId: "r1",
++		status: "running",
++		childPid: DEAD_PID,
++		updatedAt: minutesAgo(600),
++		project: "demo",
++		branch: "codex/demo",
++	});
++	const result = runReconcile(root, ["--apply"]);
++	assert.equal(result.status, 0, result.stderr);
++	assert.match(result.stdout, /RECONCILED r1/);
++	assert.match(result.stdout, /1 stale, 0 healthy/);
++	assert.doesNotMatch(result.stdout, /dry-run/);
++	const health = readHealth(runDir);
++	assert.equal(health.status, "abandoned");
++	assert.equal(health.terminalReason, "stale_run_reconciled");
++	assert.equal(health.failureClass, "process");
++	assert.equal(health.failureOwner, "environment");
++	assert.equal(health.reconciledReason, "pid_not_alive+heartbeat_stale");
++	assert.ok(!Number.isNaN(Date.parse(health.reconciledAt)), "reconciledAt must be an ISO timestamp");
++	// Untouched fields survive, and no temp file is left behind.
++	assert.equal(health.runId, "r1");
++	assert.equal(health.project, "demo");
++	assert.equal(health.branch, "codex/demo");
++	assert.equal(health.childPid, DEAD_PID);
++	assert.equal(existsSync(join(runDir, "health.json.tmp")), false);
++});
++
++test("apply does not touch summary.json or events.jsonl", () => {
++	const root = makeRoot();
++	const runDir = writeRun(
++		root,
++		"proj/has-extra",
++		{ runId: "r2", status: "running", childPid: DEAD_PID, updatedAt: minutesAgo(600) },
++		{ summary: { runId: "r2", finalText: "done" } },
++	);
++	writeFileSync(join(runDir, "events.jsonl"), '{"type":"note"}\n');
++	const summaryBefore = readFileSync(join(runDir, "summary.json"), "utf8");
++	const eventsBefore = readFileSync(join(runDir, "events.jsonl"), "utf8");
++	const result = runReconcile(root, ["--apply"]);
++	assert.equal(result.status, 0, result.stderr);
++	assert.match(result.stdout, /0 stale, 1 healthy/);
++	assert.equal(readFileSync(join(runDir, "summary.json"), "utf8"), summaryBefore);
++	assert.equal(readFileSync(join(runDir, "events.jsonl"), "utf8"), eventsBefore);
++	assert.equal(readHealth(runDir).status, "running");
++});
++
++test("a running run with a live pid and fresh heartbeat is left alone", () => {
++	const root = makeRoot();
++	const runDir = writeRun(root, "proj/live", {
++		runId: "r3",
++		status: "running",
++		childPid: process.pid,
++		updatedAt: new Date().toISOString(),
++	});
++	const result = runReconcile(root, ["--apply"]);
++	assert.equal(result.status, 0, result.stderr);
++	assert.match(result.stdout, /0 stale, 1 healthy/);
++	assert.equal(readHealth(runDir).status, "running");
++});
++
++test("a live pid with a stale heartbeat is still reconciled", () => {
++	const root = makeRoot();
++	const runDir = writeRun(root, "proj/zombie", {
++		runId: "r4",
++		status: "running",
++		childPid: process.pid,
++		updatedAt: minutesAgo(600),
++	});
++	const result = runReconcile(root, ["--apply"]);
++	assert.equal(result.status, 0, result.stderr);
++	assert.match(result.stdout, /RECONCILED r4/);
++	assert.match(result.stdout, /reason=pid_alive\+heartbeat_stale/);
++	assert.equal(readHealth(runDir).status, "abandoned");
++});
++
++test("a missing pid counts as not alive", () => {
++	const root = makeRoot();
++	const runDir = writeRun(root, "proj/no-pid", { runId: "r5", status: "running", updatedAt: minutesAgo(600) });
++	const result = runReconcile(root, ["--apply"]);
++	assert.equal(result.status, 0, result.stderr);
++	assert.match(result.stdout, /reason=pid_missing\+heartbeat_stale/);
++	assert.equal(readHealth(runDir).status, "abandoned");
++});
++
++test("--staleness-minutes controls the heartbeat window", () => {
++	const root = makeRoot();
++	// Live pid keeps the process check satisfied, so only the heartbeat age decides;
++	// a live pid with a stale heartbeat is a wedged run and must be reconciled.
++	const runDir = writeRun(root, "proj/recent", { runId: "r6", status: "running", childPid: process.pid, updatedAt: minutesAgo(30) });
++	const defaultWindow = runReconcile(root);
++	assert.equal(defaultWindow.status, 0, defaultWindow.stderr);
++	assert.match(defaultWindow.stdout, /0 stale, 1 healthy/);
++
++	const narrow = runReconcile(root, ["--staleness-minutes", "10", "--apply"]);
++	assert.equal(narrow.status, 0, narrow.stderr);
++	assert.match(narrow.stdout, /RECONCILED r6 reason=pid_alive\+heartbeat_stale/);
++	assert.equal(readHealth(runDir).status, "abandoned");
++});
++
++test("completed runs and invalid health files are reported, never rewritten", () => {
++	const root = makeRoot();
++	const completed = writeRun(root, "proj/done", { runId: "r7", status: "completed", childPid: DEAD_PID });
++	const malformed = writeRun(root, "proj/bad", null, { raw: "{ not json" });
++	const result = runReconcile(root, ["--apply"]);
++	assert.equal(result.status, 0, result.stderr);
++	assert.match(result.stdout, /INVALID bad .*reason=invalid_health/);
++	assert.match(result.stdout, /0 stale, 1 healthy \(1 invalid_health\)/);
++	assert.equal(readHealth(completed).status, "completed");
++	assert.equal(readFileSync(join(malformed, "health.json"), "utf8"), "{ not json");
++});
++
++test("missing or invalid runs root exits 2", () => {
++	const root = makeRoot();
++	const missing = join(root, "nope");
++	const absent = runReconcile(missing);
++	assert.equal(absent.status, 2);
++	assert.match(absent.stderr, /Runs root does not exist/);
++	assert.match(absent.stderr, /nope/);
++
++	const unknown = spawnSync(process.execPath, [SCRIPT, "--bogus"], { encoding: "utf8" });
++	assert.equal(unknown.status, 2);
++	assert.match(unknown.stderr, /Unknown argument: --bogus/);
++
++	const badNumber = spawnSync(process.execPath, [SCRIPT, "--staleness-minutes", "abc"], { encoding: "utf8" });
++	assert.equal(badNumber.status, 2);
++	assert.match(badNumber.stderr, /--staleness-minutes/);
++});
