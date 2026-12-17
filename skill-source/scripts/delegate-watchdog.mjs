@@ -141,12 +141,26 @@ export function createProtocolState() {
 		autoRetryMaxAttempts: 0,
 		lastAutoRetryEndSuccess: null,
 		providerErrorText: null,
+		assistantStreamError: null,
 		compactionCount: 0,
 	};
 }
 
 export function recordProtocolEvent(state, event) {
 	state.lastEventType = event?.type ?? state.lastEventType;
+	// Prime Agent 0.10 RPC ends a failed provider stream with exit 0 and a
+	// balanced message stream; the final assistant stopReason carries the error.
+	if (event?.type === "message_end" || event?.type === "turn_end") {
+		const message = event.message;
+		if (message?.role === "assistant") {
+			const errorText = protocolErrorText(message.errorMessage);
+			if (message.stopReason === "error" || errorText) {
+				state.assistantStreamError = errorText ?? `provider stream ended with stopReason=${message.stopReason ?? "error"}`;
+			} else {
+				state.assistantStreamError = null;
+			}
+		}
+	}
 	switch (event?.type) {
 		case "session":
 			state.sessionCount++;
@@ -235,6 +249,7 @@ export function evaluateProtocol(state) {
 		compactionCount: state.compactionCount ?? 0,
 		lastAutoRetryEndSuccess: state.lastAutoRetryEndSuccess ?? null,
 		providerErrorText: state.providerErrorText ?? null,
+		assistantStreamError: state.assistantStreamError ?? null,
 	};
 }
 
@@ -242,13 +257,16 @@ export function evaluateProtocol(state) {
 // retry budget, so the failure belongs to the provider, not to the worker.
 // Requires the LAST retry to have failed: a run that retried and then recovered
 // must stay attributed to the worker's own outcome.
+// Prime Agent 0.10 RPC can also exit 0 after a failed provider stream without
+// auto_retry events; the final assistant stopReason still records that fault.
 export function providerFailureEvidence(protocol) {
 	if (!protocol || typeof protocol !== "object") return null;
-	if (Number(protocol.autoRetryFailureCount ?? 0) < 1) return null;
-	if (protocol.lastAutoRetryEndSuccess !== false) return null;
+	const retriesExhausted = Number(protocol.autoRetryFailureCount ?? 0) >= 1 && protocol.lastAutoRetryEndSuccess === false;
+	const streamError = typeof protocol.assistantStreamError === "string" && protocol.assistantStreamError.trim() !== "";
+	if (!retriesExhausted && !streamError) return null;
 	return {
 		reason: "provider_error",
-		detail: protocol.providerErrorText ?? "provider retries exhausted",
+		detail: protocol.providerErrorText ?? protocol.assistantStreamError ?? "provider retries exhausted",
 		retryAttempts: Number(protocol.autoRetryStartCount ?? 0),
 		maxAttempts: Number(protocol.autoRetryMaxAttempts ?? 0),
 		compactionCount: Number(protocol.compactionCount ?? 0),

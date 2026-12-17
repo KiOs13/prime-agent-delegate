@@ -206,6 +206,20 @@ function readPrimeVersion() {
 	return version;
 }
 
+function parsePrimeVersion(version) {
+	const match = String(version).match(/(\d+)\.(\d+)(?:\.(\d+))?/);
+	return match ? [Number(match[1]), Number(match[2]), Number(match[3] ?? 0)] : null;
+}
+
+// Prime Agent 0.10 removed --no-tools; refuse before spawning instead of
+// passing a flag the runtime rejects with "Unknown option".
+function assertNoToolsSupported(version) {
+	const parsed = parsePrimeVersion(version);
+	if (parsed && (parsed[0] > 0 || (parsed[0] === 0 && parsed[1] >= 10))) {
+		fail(`--no-tools is not supported by Prime Agent ${version}: the flag was removed in Prime Agent 0.10. Run without --no-tools, or use Prime Agent 0.9.x.`);
+	}
+}
+
 // --status-dir: read-only health check against a previous run's out-dir.
 // Never starts Prime Agent. Exits 0 only for healthy/non-stale state.
 function runStatusCommand(statusDir) {
@@ -487,6 +501,12 @@ try {
 	fail(error.message);
 }
 
+let primeVersion = null;
+if (options.noTools) {
+	primeVersion = readPrimeVersion();
+	assertNoToolsSupported(primeVersion);
+}
+
 if (options.prepareCommand) {
 	const runId = randomUUID();
 	const threadId = options.threadId ?? "default";
@@ -649,7 +669,7 @@ if (options.requireChange) {
 		fail("--require-change requires a clean delegated worktree");
 	}
 }
-const primeVersion = readPrimeVersion();
+primeVersion ??= readPrimeVersion();
 
 writeFileSync(workerPromptPath, `${auditTaskContract}\n`, "utf8");
 
@@ -1457,7 +1477,7 @@ async function onChildClose(code, signal) {
 	health = updateHealth(health, {
 		providerRetryCount: protocol.autoRetryStartCount ?? 0,
 		providerRetryFailureCount: protocol.autoRetryFailureCount ?? 0,
-		providerErrorText: protocol.providerErrorText ?? null,
+		providerErrorText: protocol.providerErrorText ?? protocol.assistantStreamError ?? null,
 		now: Date.now(),
 	});
 

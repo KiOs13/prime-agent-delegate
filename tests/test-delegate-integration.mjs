@@ -428,6 +428,31 @@ test("no-tools remains inline-only across transports", () => {
 	assert.equal(existsSync(oversizedOut), false);
 });
 
+test("--no-tools is rejected explicitly on Prime Agent 0.10+", () => {
+	const cwd = createRepo();
+	const outDir = join(cwd, ".prime-delegate", "runs", "no-tools-010");
+	const result = runDelegate({
+		cwd,
+		outDir,
+		prompt: "no tools on new runtime",
+		args: ["--no-tools"],
+		env: { PRIME_AGENT_DELEGATE_FAKE_VERSION: "prime-agent 0.10.8" },
+	});
+	assert.equal(result.status, 2);
+	assert.ok(result.stderr.includes("--no-tools is not supported by Prime Agent"), result.stderr);
+	assert.ok(result.stderr.includes("removed in Prime Agent 0.10"), result.stderr);
+	assert.equal(existsSync(outDir), false);
+
+	const prepared = runDelegate({
+		cwd,
+		prompt: "no tools prepare",
+		args: ["--prepare-command", "--no-tools"],
+		env: { PRIME_AGENT_DELEGATE_FAKE_VERSION: "prime-agent 0.10.8" },
+	});
+	assert.equal(prepared.status, 2);
+	assert.ok(prepared.stderr.includes("--no-tools is not supported by Prime Agent"), prepared.stderr);
+});
+
 test("inline delivery carries a wire-only truncation marker and audit contract stays clean", () => {
 	const cwd = createRepo();
 	const outDir = join(cwd, ".prime-delegate", "runs", "inline-end-marker");
@@ -686,6 +711,25 @@ test("provider retries that never recover are attributed to the provider", () =>
 	assert.match(summary.providerFailure.detail, /MissingSessionID/);
 	// Provider faults are classified but stay non-restartable by contract.
 	assert.equal(summary.status, "failed");
+	assert.equal(summary.restartCount, 0);
+});
+
+test("a provider stream error in rpc without auto_retry events is provider failure", () => {
+	// Prime Agent 0.10 RPC ends a failed provider stream with exit 0, a balanced
+	// event stream, and no auto_retry events; only message.stopReason marks it.
+	const cwd = createRepo();
+	const outDir = join(cwd, ".prime-delegate", "runs", "provider-stream-error");
+	const result = runDelegate({ cwd, outDir, scenario: "provider-stream-error", prompt: "provider stream error" });
+	const summary = json(join(outDir, "summary.json"));
+	assert.equal(result.status, 1);
+	assert.equal(summary.protocolComplete, true, JSON.stringify(summary.protocol));
+	assert.equal(summary.status, "failed");
+	assert.equal(summary.terminalReason, "provider_error");
+	assert.equal(summary.failureClass, "provider");
+	assert.equal(summary.failureOwner, "provider");
+	assert.equal(summary.protocol.autoRetryStartCount, 0);
+	assert.equal(summary.protocol.assistantStreamError, "Connection error.");
+	assert.match(summary.providerFailure.detail, /Connection error/);
 	assert.equal(summary.restartCount, 0);
 });
 

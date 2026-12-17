@@ -7,7 +7,7 @@ import { join } from "node:path";
 
 const args = process.argv.slice(2);
 if (args.includes("--version")) {
-	process.stdout.write("prime-agent 0.8.0-test\n");
+	process.stdout.write(`${process.env.PRIME_AGENT_DELEGATE_FAKE_VERSION ?? "prime-agent 0.8.0-test"}\n`);
 	process.exit(0);
 }
 if (args.includes("status") && args.includes("--json")) {
@@ -116,6 +116,17 @@ function emitScenario({ includeSession = true } = {}) {
 			emit({ type: "agent_end", messages: [] });
 			emit({ type: "auto_retry_end", attempt, success: false, finalError: providerError });
 		}
+		return;
+	}
+	if (scenario === "provider-stream-error") {
+		// Prime Agent 0.10 RPC: balanced stream and exit 0, no auto_retry
+		// events, but the final assistant message reports stopReason "error".
+		if (includeSession) emit({ type: "session", version: 3 });
+		emit({ type: "agent_start" });
+		emit({ type: "turn_start", turn: 1 });
+		emit({ type: "message_end", message: { role: "assistant", content: [], stopReason: "error", errorMessage: "Connection error." } });
+		emit({ type: "turn_end", turn: 1, message: { role: "assistant", content: [], stopReason: "error", errorMessage: "Connection error." } });
+		emit({ type: "agent_end", messages: [] });
 		return;
 	}
 	if (scenario === "usage-turns") {

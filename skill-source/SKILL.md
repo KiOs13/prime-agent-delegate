@@ -7,7 +7,7 @@ description: Delegate bounded implementation, prototyping, investigation, or tes
 
 Use `/usr/bin/prime-agent` in the local `Ubuntu` WSL distribution. Reuse its
 current configuration and credentials. Do not install, update, log out, or
-expose credentials. Prime Agent `0.9.3` is the verified runtime.
+expose credentials. Prime Agent `0.10.8` is the verified runtime.
 
 ## Authority
 
@@ -146,7 +146,9 @@ a run-unique expected token before the task and ends with the matching `TASK END
 MARKER: <hex>` line. If the final line is missing or altered, the worker reports
 `task_integrity_mismatch`; the launcher retries once through SHA-256-verified task
 parts, but only while the worktree still matches its baseline. `--no-tools` remains
-inline-only because it cannot read task parts. The audit artifact `worker-prompt.md`
+inline-only on Prime Agent 0.9.x because it cannot read task parts; Prime Agent
+0.10 removed that flag and the launcher refuses `--no-tools` explicitly there.
+The audit artifact `worker-prompt.md`
 intentionally stays without the marker (wire-only rule).
 
 ## Modes
@@ -179,9 +181,11 @@ byte-perfect. Tools-enabled runs ship short tasks inline (see "Task context" for
 threshold and integrity gate) and larger tasks through
 `task-parts/manifest.json`; RPC or CLI then carries only the short manifest
 instruction directing Prime to batch-read all task parts, verify the stitched
-checksum, and only then execute. `--no-tools` cannot read files, so it stays
-inline-only and limited to effective prompts of at most
-`--inline-task-bytes` UTF-8 bytes.
+checksum, and only then execute. On Prime Agent 0.9.x `--no-tools` cannot read
+files, so it stays inline-only and is limited to effective prompts of at most
+`--inline-task-bytes` UTF-8 bytes. On 0.10+ the flag is unsupported and the
+launcher fails with an explicit error before spawning Prime; use a
+tools-enabled run there.
 
 Optional metadata:
 

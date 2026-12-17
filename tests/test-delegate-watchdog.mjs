@@ -395,6 +395,7 @@ test("protocol lifecycle requires complete balanced evidence", () => {
 		compactionCount: 0,
 		lastAutoRetryEndSuccess: null,
 		providerErrorText: null,
+		assistantStreamError: null,
 	});
 	recordProtocolParseError(state);
 	const afterError = evaluateProtocol(state);
@@ -810,6 +811,32 @@ test("provider evidence requires the last retry to have failed", () => {
 	const recoveredResult = evaluateProtocol(recovered);
 	assert.equal(recoveredResult.autoRetryFailureCount, 1);
 	assert.equal(providerFailureEvidence(recoveredResult), null);
+});
+
+test("a final assistant stream error is provider evidence without auto_retry events", () => {
+	const state = createProtocolState();
+	recordProtocolEvent(state, { type: "session", version: 3 });
+	recordProtocolEvent(state, { type: "agent_start" });
+	recordProtocolEvent(state, { type: "turn_start" });
+	recordProtocolEvent(state, { type: "message_end", message: { role: "assistant", content: [], stopReason: "error", errorMessage: "Connection error." } });
+	recordProtocolEvent(state, { type: "turn_end", message: { role: "assistant", content: [], stopReason: "error", errorMessage: "Connection error." } });
+	recordProtocolEvent(state, { type: "agent_end", messages: [] });
+	const result = evaluateProtocol(state);
+	assert.equal(result.complete, true);
+	assert.equal(result.assistantStreamError, "Connection error.");
+	const evidence = providerFailureEvidence(result);
+	assert.equal(evidence.reason, "provider_error");
+	assert.equal(evidence.retryAttempts, 0);
+	assert.match(evidence.detail, /Connection error/);
+
+	// A recovered assistant message clears earlier stream-error evidence.
+	const recovered = createProtocolState();
+	recordProtocolEvent(recovered, { type: "session", version: 3 });
+	recordProtocolEvent(recovered, { type: "agent_start" });
+	recordProtocolEvent(recovered, { type: "message_end", message: { role: "assistant", content: [], stopReason: "error", errorMessage: "Connection error." } });
+	recordProtocolEvent(recovered, { type: "message_end", message: { role: "assistant", content: [{ type: "text", text: "OK" }], stopReason: "stop" } });
+	recordProtocolEvent(recovered, { type: "agent_end", messages: [] });
+	assert.equal(providerFailureEvidence(evaluateProtocol(recovered)), null);
 });
 
 test("provider failure is attributed to the provider, not the worker", () => {
