@@ -319,7 +319,7 @@ test("worker receives the task contract inline without an @file lookup", () => {
 
 test("V2 metadata defaults and validation", () => {
 	assert.equal(SUMMARY_SCHEMA_VERSION, 2);
-	assert.equal(DELEGATE_VERSION, "2.0.0");
+	assert.equal(DELEGATE_VERSION, "2.0.1");
 	assert.deepEqual(normalizeRunMetadata({ autonomous: false, requireChange: false }), {
 		taskId: null,
 		workPackageId: null,

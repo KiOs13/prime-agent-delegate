@@ -15,7 +15,7 @@ import { readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 
 export const SCHEMA_VERSION = 1;
 export const SUMMARY_SCHEMA_VERSION = 2;
-export const DELEGATE_VERSION = "2.0.0";
+export const DELEGATE_VERSION = "2.0.1";
 
 export const STATUS = Object.freeze({
 	STARTING: "starting",
